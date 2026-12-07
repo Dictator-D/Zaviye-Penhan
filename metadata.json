@@ -1,0 +1,6 @@
+{
+  "name": "زاویه پنهان: با هوش مصنوعی",
+  "description": "بازی کارآگاهی معمایی تفکر جانبی به زبان فارسی با بازجویی هوشمند، سرنخ‌های مرحله‌ای و پرونده‌های رازآلود.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

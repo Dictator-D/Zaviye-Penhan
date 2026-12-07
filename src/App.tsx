@@ -1,0 +1,1537 @@
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { AnimatePresence, motion } from 'motion/react';
+import type { DetectiveGearItem } from './data/cases';
+import {
+  HEART_RECOVERY_COIN_COST,
+  MAX_DAILY_VIDEOS,
+  MAX_HEARTS,
+  calculateCaseRewards,
+  createInitialCaseProgress,
+  createInitialPlayerState,
+  evaluateGearPurchase,
+  getAssignedDifficultyTier,
+  getDailyChestReward,
+  getInstantSolveCost,
+  getNextMidnightTimestamp,
+  getNextUnlockedCaseId,
+  loadPlayerState,
+  reconcileDailyChestState,
+  savePlayerState,
+  toPersianDigits,
+  validateReferralCode,
+} from './logic/gameRules';
+import {
+  LUCKY_WHEEL_COOLDOWN_MS,
+  LUCKY_WHEEL_INSTANT_SPIN_COST,
+  isLuckyWheelReady,
+  type WheelSlice,
+} from './logic/luckyWheel';
+import {
+  buildSegmentSnapshot,
+  checkRemoteContentUpdate,
+  getAllAvailableCases,
+  loadDownloadedContent,
+  persistAndPublishSegmentSnapshot,
+  saveDownloadedContent,
+  shouldShowUpdateAnnouncement,
+  toggleSimulatedSeasonTwoUpdate,
+} from './logic/contentUpdateEngine';
+import {
+  AD_FAILURE_TOAST_FA,
+  getAdBridgeStatusLabelFa,
+  requestRewardedAd,
+  triggerPostCaseInterstitialIfEligible,
+  type AdPlacementKey,
+} from './services/adManager';
+import {
+  getAttachedNativeMyketBridge,
+  getMyketBillingStatusLabelFa,
+  initiateMyketBundlePurchase,
+  type MyketProductKey,
+} from './services/myketBilling';
+import {
+  ACCOUNT_LINK_BONUS_COINS,
+  loadAccountSession,
+  logoutCloudAccount,
+  mergeCloudSnapshotIntoPlayerState,
+  syncCloudProgress,
+  type AccountAuthResult,
+  type CloudAccountSession,
+} from './services/cloudAccount';
+import type {
+  AiMode,
+  AudioSettings,
+  DownloadedContentStore,
+  MainTab,
+  PlayerState,
+  VerdictType,
+} from './types/game';
+import { soundEngine } from './audio/soundEngine';
+import { IntroScreen } from './components/IntroScreen';
+import { TopHud } from './components/TactileUI';
+import { CoinFlyOverlay, type CoinBurstEvent } from './components/CoinFlyOverlay';
+import { BottomNav } from './components/BottomNav';
+import { HomeTab } from './components/HomeTab';
+import { StagesTab } from './components/StagesTab';
+import { ShopTab } from './components/ShopTab';
+import { ActiveCaseScreen, type CaseSolveSummary } from './components/ActiveCaseScreen';
+import { LuckyWheelModal, type WheelSpinMode } from './components/LuckyWheelModal';
+import { AccountModal } from './components/AccountModal';
+import {
+  CelebrationModal,
+  type CelebrationModalConfig,
+} from './components/CelebrationModal';
+import {
+  UpdateAnnouncementModal,
+  type UpdateAnnouncementConfig,
+} from './components/UpdateAnnouncementModal';
+import {
+  DailyStreakModal,
+  ProfileSettingsModal,
+  RewardVideoOverlay,
+  TutorialModal,
+  type RewardVideoConfig,
+} from './components/Overlays';
+
+// Matches visual RTL dock order: Right (stages=0), Center (home=1), Left (shop=2)
+const TAB_ORDER: Record<MainTab, number> = {
+  stages: 0,
+  home: 1,
+  shop: 2,
+};
+
+export default function App() {
+  const initialStateRef = useRef<PlayerState | null>(null);
+  if (!initialStateRef.current) {
+    initialStateRef.current = loadPlayerState();
+  }
+  const previousLastActiveAtRef = useRef<number>(initialStateRef.current.lastActiveAt);
+
+  const [state, setState] = useState<PlayerState>(() => initialStateRef.current!);
+  const [downloadedContent, setDownloadedContent] = useState<DownloadedContentStore>(() =>
+    loadDownloadedContent()
+  );
+  const [showIntro, setShowIntro] = useState<boolean>(() => {
+    if (typeof window === 'undefined') return true;
+    const params = new URLSearchParams(window.location.search);
+    return params.get('autostart') !== '1';
+  });
+  const [activeTab, setActiveTab] = useState<MainTab>('home');
+  const prevTabRef = useRef<MainTab>('home');
+  const [tabDirection, setTabDirection] = useState<number>(1);
+  const [selectedSeason, setSelectedSeason] = useState<'s1' | 's2'>('s1');
+  const [openCaseId, setOpenCaseId] = useState<number | null>(null);
+  const [tutorialOpen, setTutorialOpen] = useState(false);
+  const [profileModalOpen, setProfileModalOpen] = useState(false);
+  const [dailyStreakModalOpen, setDailyStreakModalOpen] = useState(false);
+  const [luckyWheelOpen, setLuckyWheelOpen] = useState(false);
+  const [videoSpinTriggerKey, setVideoSpinTriggerKey] = useState(0);
+  const [videoOverlay, setVideoOverlay] = useState<RewardVideoConfig | null>(null);
+  const [celebration, setCelebration] = useState<CelebrationModalConfig | null>(null);
+  const [updateModal, setUpdateModal] = useState<UpdateAnnouncementConfig | null>(null);
+  const [adLoadingPlacement, setAdLoadingPlacement] = useState<AdPlacementKey | null>(null);
+  const [simulateAdFailure, setSimulateAdFailure] = useState(false);
+  const [purchasingBundleKey, setPurchasingBundleKey] = useState<MyketProductKey | null>(null);
+  const [simulateMyketPurchase, setSimulateMyketPurchase] = useState(false);
+  const [accountSession, setAccountSession] = useState<CloudAccountSession | null>(() =>
+    loadAccountSession()
+  );
+  const [accountModalMode, setAccountModalMode] = useState<'register' | 'login' | null>(null);
+  const [cloudSyncing, setCloudSyncing] = useState(false);
+  const [toast, setToast] = useState<{
+    message: string;
+    action?: { label: string; onClick: () => void };
+  } | null>(null);
+  const [fullscreenAttempted, setFullscreenAttempted] = useState(false);
+  const [coinBursts, setCoinBursts] = useState<CoinBurstEvent[]>([]);
+  const [coinImpactKey, setCoinImpactKey] = useState(0);
+  const mainFrameRef = useRef<HTMLElement | null>(null);
+  const burstSeqRef = useRef(1);
+
+  const allCases = useMemo(() => getAllAvailableCases(downloadedContent), [downloadedContent]);
+
+  const segmentSnapshot = useMemo(
+    () =>
+      buildSegmentSnapshot(
+        allCases,
+        state,
+        downloadedContent.version,
+        Date.now(),
+        previousLastActiveAtRef.current
+      ),
+    [allCases, state, downloadedContent.version]
+  );
+
+  const showToastMessage = useCallback(
+    (msg: string, action?: { label: string; onClick: () => void }) => {
+      setToast({ message: msg, action });
+    },
+    []
+  );
+
+  const triggerCoinFly = useCallback(
+    (originXRatio = 0.5, originYRatio = 0.52, count = 7) => {
+      const id = burstSeqRef.current++;
+      setCoinBursts((prev) => [...prev, { id, originXRatio, originYRatio, count }]);
+    },
+    []
+  );
+
+  const handleBurstImpact = useCallback(() => {
+    setCoinImpactKey((k) => k + 1);
+  }, []);
+
+  const handleBurstDone = useCallback((id: number) => {
+    setCoinBursts((prev) => prev.filter((b) => b.id !== id));
+  }, []);
+
+  const handleSelectTab = useCallback((nextTab: MainTab) => {
+    const prevIdx = TAB_ORDER[prevTabRef.current];
+    const nextIdx = TAB_ORDER[nextTab];
+    setTabDirection(nextIdx >= prevIdx ? 1 : -1);
+    prevTabRef.current = nextTab;
+    setActiveTab(nextTab);
+  }, []);
+
+  useEffect(() => {
+    if (!toast) return;
+    const duration = toast.action ? 5200 : 3400;
+    const t = window.setTimeout(() => setToast(null), duration);
+    return () => clearTimeout(t);
+  }, [toast]);
+
+  // Persist player progress
+  useEffect(() => {
+    savePlayerState(state);
+  }, [state]);
+
+  // Background debounced cloud sync whenever a player is signed in
+  useEffect(() => {
+    if (!accountSession) return;
+    const t = window.setTimeout(() => {
+      syncCloudProgress(accountSession, state).catch(() => {});
+    }, 1200);
+    return () => clearTimeout(t);
+  }, [
+    accountSession,
+    state.coins,
+    state.xp,
+    state.hearts,
+    state.activeCaseId,
+    state.freeClueVouchers,
+    state.bonusWheelTickets,
+    state.dailyChest,
+    state.cases,
+  ]);
+
+  // Persist downloaded online content store
+  useEffect(() => {
+    saveDownloadedContent(downloadedContent);
+  }, [downloadedContent]);
+
+  // Publish live 3-tier player segmentation snapshot to device & outer mobile shell
+  useEffect(() => {
+    persistAndPublishSegmentSnapshot(segmentSnapshot);
+    setState((prev) => {
+      if (prev.playerSegment === segmentSnapshot.segment) return prev;
+      return { ...prev, playerSegment: segmentSnapshot.segment };
+    });
+  }, [segmentSnapshot]);
+
+  // Update lastActiveAt gently on launch AFTER initial segment snapshot captured the prior visit time
+  useEffect(() => {
+    const now = Date.now();
+    setState((prev) => ({ ...prev, lastActiveAt: now }));
+  }, []);
+
+  // Silent Background Online Content Check (4-second timeout, zero errors offline or when URL empty)
+  useEffect(() => {
+    let active = true;
+    const runSilentCheck = async () => {
+      const result = await checkRemoteContentUpdate(downloadedContent);
+      if (!active) return;
+
+      const latestStore = result.updated ? result.store : downloadedContent;
+      if (result.updated) {
+        setDownloadedContent(latestStore);
+      }
+
+      if (shouldShowUpdateAnnouncement(latestStore, state.contentVersionSeen)) {
+        const mergedCases = getAllAvailableCases(latestStore);
+        const snap = buildSegmentSnapshot(
+          mergedCases,
+          state,
+          latestStore.version,
+          Date.now(),
+          previousLastActiveAtRef.current
+        );
+        const newCasesCount = Math.max(
+          result.addedCount,
+          latestStore.extraCases.length || 3
+        );
+        setUpdateModal({
+          variant: snap.segment === 'completed' ? 'completed' : 'midway',
+          seasonOrStageName:
+            latestStore.announcementLabel || latestStore.seasonTwoTitle,
+          addedCount: newCasesCount,
+          activeCaseLabel: snap.activeCaseTitle,
+        });
+      }
+    };
+
+    runSilentCheck();
+    return () => {
+      active = false;
+    };
+    // Run once on app launch
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
+
+  // Automatic live midnight rollover check for Daily Chest
+  useEffect(() => {
+    const interval = window.setInterval(() => {
+      const now = Date.now();
+      setState((prev) => {
+        if (now < prev.dailyChest.nextResetAt) return prev;
+        const nextChest = reconcileDailyChestState(prev.dailyChest, now);
+        if (
+          nextChest.currentDay === prev.dailyChest.currentDay &&
+          nextChest.claimedToday === prev.dailyChest.claimedToday &&
+          nextChest.nextResetAt === prev.dailyChest.nextResetAt
+        ) {
+          return prev;
+        }
+        return {
+          ...prev,
+          dailyChest: nextChest,
+        };
+      });
+    }, 1000);
+    return () => clearInterval(interval);
+  }, []);
+
+  // Sync audio settings with engine
+  useEffect(() => {
+    soundEngine.updateSettings(state.audio);
+  }, [state.audio]);
+
+  // Mirror state machine to document.body.dataset.state
+  useEffect(() => {
+    document.body.dataset.state = showIntro ? 'title' : 'playing';
+  }, [showIntro]);
+
+  // Mobile fullscreen request on first tap (safe & non-blocking)
+  const handleFirstInteraction = useCallback(() => {
+    soundEngine.unlockAndStartAmbience();
+    if (fullscreenAttempted) return;
+    setFullscreenAttempted(true);
+    const isTouchMobile =
+      typeof window !== 'undefined' &&
+      window.innerWidth <= 520 &&
+      'ontouchstart' in window;
+    if (isTouchMobile && document.documentElement.requestFullscreen && !document.fullscreenElement) {
+      document.documentElement.requestFullscreen().catch(() => {});
+    }
+  }, [fullscreenAttempted]);
+
+  const markUpdateVersionSeen = useCallback(() => {
+    setDownloadedContent((prev) => ({
+      ...prev,
+      seenVersion: prev.version,
+    }));
+    setState((prev) => ({
+      ...prev,
+      contentVersionSeen: Math.max(prev.contentVersionSeen, downloadedContent.version),
+    }));
+  }, [downloadedContent.version]);
+
+  const handleNotifySeasonTwo = () => {
+    showToastMessage('عالی! به محض باز شدن فصل ۲ «عمارت متروکه» به تو خبر می‌دهیم.');
+  };
+
+  /* ==================== DAILY CHEST ==================== */
+
+  const handleClaimDailyChest = () => {
+    if (state.dailyChest.claimedToday) return;
+    const reward = getDailyChestReward(state.dailyChest.currentDay);
+    setState((prev) => {
+      if (prev.dailyChest.claimedToday) return prev;
+      return {
+        ...prev,
+        coins: prev.coins + reward,
+        dailyChest: {
+          ...prev.dailyChest,
+          claimedToday: true,
+          nextResetAt: getNextMidnightTimestamp(Date.now()),
+        },
+      };
+    });
+    setCelebration({
+      mode: 'reward',
+      rewardType: 'coins',
+      amount: reward,
+      unitLabel: 'سکه طلایی',
+      sourceLabel: `صندوق روز ${toPersianDigits(state.dailyChest.currentDay)} با موفقیت باز شد!`,
+      boxKind: 'chest',
+      flyCoinsOnClaim: true,
+    });
+  };
+
+  /* ==================== UNIFIED AD NETWORK DISPATCHER ==================== */
+
+  const grantRewardedVideoCompletion = useCallback((cfg: RewardVideoConfig) => {
+    if (cfg.kind === 'wheel_bonus') {
+      setState((prev) => ({
+        ...prev,
+        luckyWheelAdUsedForWindowAt: prev.luckyWheelNextSpinAt || Date.now(),
+      }));
+      setVideoSpinTriggerKey((k) => k + 1);
+      return;
+    }
+
+    setState((prev) => {
+      if (cfg.kind === 'double_chest') {
+        return {
+          ...prev,
+          coins: prev.coins + cfg.rewardCoins,
+          dailyChest: {
+            ...prev.dailyChest,
+            claimedToday: true,
+            doubledToday: true,
+          },
+        };
+      }
+      if (cfg.kind === 'daily_ad') {
+        return {
+          ...prev,
+          coins: prev.coins + cfg.rewardCoins,
+          dailyVideoWatched: Math.min(MAX_DAILY_VIDEOS, prev.dailyVideoWatched + 1),
+        };
+      }
+      return {
+        ...prev,
+        hearts: prev.maxHearts,
+      };
+    });
+
+    if (cfg.rewardCoins > 0) {
+      setCelebration({
+        mode: 'reward',
+        rewardType: 'coins',
+        amount: cfg.rewardCoins,
+        unitLabel: 'سکه طلایی',
+        sourceLabel:
+          cfg.kind === 'double_chest'
+            ? 'پاداش دو برابر صندوق روزانه به حسابت واریز شد!'
+            : 'پاداش تماشای ویدیوی جایزه‌دار به حسابت واریز شد!',
+        boxKind: cfg.kind === 'double_chest' ? 'chest' : 'gift',
+        flyCoinsOnClaim: true,
+      });
+    } else {
+      setCelebration({
+        mode: 'reward',
+        rewardType: 'focus',
+        amount: MAX_HEARTS,
+        unitLabel: 'لامپ تمرکز',
+        sourceLabel: 'تمام ۵ لامپ تمرکز تو دوباره پرنور و آماده شدند!',
+        boxKind: 'gift',
+        flyCoinsOnClaim: false,
+      });
+    }
+  }, []);
+
+  const handleRequestRewardedAd = async (
+    kind: 'double_chest' | 'daily_ad' | 'heart_refill' | 'wheel_bonus'
+  ) => {
+    const placementMap: Record<
+      typeof kind,
+      Exclude<AdPlacementKey, 'interstitial_post_case'>
+    > = {
+      daily_ad: 'rewarded_shop_coins',
+      double_chest: 'rewarded_double_chest',
+      wheel_bonus: 'rewarded_wheel_bonus_spin',
+      heart_refill: 'rewarded_focus_refill',
+    };
+    const placement = placementMap[kind];
+
+    const reward = getDailyChestReward(state.dailyChest.currentDay);
+    const cfg: RewardVideoConfig =
+      kind === 'double_chest'
+        ? {
+            kind,
+            rewardCoins: reward,
+            rewardHearts: 0,
+            title: `دو برابر کردن جایزه صندوق (+${toPersianDigits(reward)} سکه)`,
+          }
+        : kind === 'daily_ad'
+        ? {
+            kind,
+            rewardCoins: 30,
+            rewardHearts: 0,
+            title: 'پاداش تماشای ویدیوی جایزه‌دار (+۳۰ سکه)',
+          }
+        : kind === 'wheel_bonus'
+        ? {
+            kind,
+            rewardCoins: 0,
+            rewardHearts: 0,
+            title: '۱ چرخش اضافه در گردونه شانس کارآگاهی',
+          }
+        : {
+            kind,
+            rewardCoins: 0,
+            rewardHearts: MAX_HEARTS,
+            title: 'شارژ کامل ۵ لامپ تمرکز',
+          };
+
+    setAdLoadingPlacement(placement);
+    const outcome = await requestRewardedAd(placement, { simulateFailure: simulateAdFailure });
+    setAdLoadingPlacement(null);
+
+    if (outcome.action === 'failed') {
+      soundEngine.playWrongBuzz();
+      showToastMessage(outcome.errorMessage ?? AD_FAILURE_TOAST_FA);
+      return;
+    }
+
+    if (outcome.action === 'completed_native') {
+      grantRewardedVideoCompletion(cfg);
+      return;
+    }
+
+    // Browser preview fallback: clean 15-second rewarded preview overlay
+    setVideoOverlay(cfg);
+  };
+
+  const handleCompleteRewardVideo = () => {
+    if (!videoOverlay) return;
+    const cfg = videoOverlay;
+    setVideoOverlay(null);
+    grantRewardedVideoCompletion(cfg);
+  };
+
+  const handleCancelRewardVideo = (closedEarly: boolean) => {
+    setVideoOverlay(null);
+    if (closedEarly) {
+      soundEngine.playWrongBuzz();
+      showToastMessage(AD_FAILURE_TOAST_FA);
+    }
+  };
+
+  /* ==================== 12-SLICE LUCKY WHEEL ==================== */
+
+  const handleWheelSpinStart = (mode: WheelSpinMode): boolean => {
+    const now = Date.now();
+    if (mode === 'free') {
+      if (!isLuckyWheelReady(state.luckyWheelNextSpinAt, now)) return false;
+      setState((prev) => ({
+        ...prev,
+        luckyWheelNextSpinAt: now + LUCKY_WHEEL_COOLDOWN_MS,
+        luckyWheelAdUsedForWindowAt: 0,
+      }));
+      return true;
+    }
+
+    if (mode === 'ticket') {
+      if (state.bonusWheelTickets <= 0) return false;
+      setState((prev) => ({
+        ...prev,
+        bonusWheelTickets: Math.max(0, prev.bonusWheelTickets - 1),
+      }));
+      return true;
+    }
+
+    if (mode === 'coins') {
+      if (state.coins < LUCKY_WHEEL_INSTANT_SPIN_COST) {
+        soundEngine.playWrongBuzz();
+        showToastMessage(`سکه کافی نداری! برای چرخش فوری به ۱۵۰ سکه نیاز است.`);
+        return false;
+      }
+      setState((prev) => ({
+        ...prev,
+        coins: Math.max(0, prev.coins - LUCKY_WHEEL_INSTANT_SPIN_COST),
+      }));
+      return true;
+    }
+
+    // video_bonus already validated by rewarded ad completion
+    return true;
+  };
+
+  const handleWheelSpinComplete = (slice: WheelSlice) => {
+    if (slice.kind === 'empty') {
+      setCelebration({
+        mode: 'pooch',
+        rewardType: 'pooch',
+        amount: 0,
+        unitLabel: 'پوچ',
+      });
+      return;
+    }
+
+    if (slice.kind === 'coins' || slice.kind === 'jackpot') {
+      setState((prev) => ({
+        ...prev,
+        coins: prev.coins + slice.amount,
+      }));
+      setCelebration({
+        mode: 'reward',
+        rewardType: 'coins',
+        amount: slice.amount,
+        unitLabel: 'سکه طلایی',
+        sourceLabel:
+          slice.kind === 'jackpot'
+            ? 'جک‌پات طلایی گردونه شانس کارآگاهی برای تو شد!'
+            : 'از گردونه شانس کارآگاهی برنده شدی!',
+        boxKind: slice.kind === 'jackpot' ? 'chest' : 'gift',
+        flyCoinsOnClaim: true,
+      });
+      return;
+    }
+
+    if (slice.kind === 'hearts') {
+      setState((prev) => ({
+        ...prev,
+        hearts: Math.min(prev.maxHearts, prev.hearts + slice.amount),
+      }));
+      setCelebration({
+        mode: 'reward',
+        rewardType: 'focus',
+        amount: slice.amount,
+        unitLabel: 'لامپ تمرکز',
+        sourceLabel: 'انرژی تمرکزت از گردونه شانس شارژ شد!',
+        boxKind: 'gift',
+        flyCoinsOnClaim: false,
+      });
+      return;
+    }
+
+    if (slice.kind === 'clue') {
+      setState((prev) => ({
+        ...prev,
+        freeClueVouchers: prev.freeClueVouchers + slice.amount,
+      }));
+      setCelebration({
+        mode: 'reward',
+        rewardType: 'clue_voucher',
+        amount: slice.amount,
+        unitLabel: 'سرنخ رایگان',
+        sourceLabel: 'در هر پرونده می‌توانی بدون خرج سکه از سرنخ رایگان استفاده کنی!',
+        boxKind: 'gift',
+        flyCoinsOnClaim: false,
+      });
+    }
+  };
+
+  /* ==================== GIFT / REFERRAL & REAL COIN GEAR SHOP ==================== */
+
+  const handleRedeemReferralCode = (code: string): { ok: boolean; message: string } => {
+    const res = validateReferralCode(code, state);
+    if (!res.ok) {
+      return { ok: false, message: res.error };
+    }
+    setState((prev) => ({
+      ...prev,
+      coins: prev.coins + res.reward,
+      referrals: {
+        ...prev.referrals,
+        coinsEarned: prev.referrals.coinsEarned + res.reward,
+        redeemedCodes: [...prev.referrals.redeemedCodes, res.code],
+      },
+    }));
+    setCelebration({
+      mode: 'reward',
+      rewardType: 'coins',
+      amount: res.reward,
+      unitLabel: 'سکه طلایی',
+      sourceLabel: `${res.label} (${res.code}) با موفقیت در حساب تو ثبت شد!`,
+      boxKind: 'gift',
+      flyCoinsOnClaim: true,
+    });
+    return {
+      ok: true,
+      message: `کد ${res.code} با موفقیت ثبت شد و ${toPersianDigits(res.reward)} سکه اضافه گردید!`,
+    };
+  };
+
+  const handleSimulateInviteShare = () => {
+    const shareText = `در بازی کارآگاهی «زاویه پنهان» با کد دعوت ${state.referrals.inviteCode} عضو شو و ۳۰ سکه رایگان بگیر!`;
+    if (navigator.clipboard) {
+      navigator.clipboard.writeText(shareText).catch(() => {});
+    }
+    setState((prev) => ({
+      ...prev,
+      coins: prev.coins + 30,
+      referrals: {
+        ...prev.referrals,
+        friendsJoined: prev.referrals.friendsJoined + 1,
+        friendsSolved: prev.referrals.friendsSolved + 1,
+        coinsEarned: prev.referrals.coinsEarned + 30,
+      },
+    }));
+    setCelebration({
+      mode: 'reward',
+      rewardType: 'coins',
+      amount: 30,
+      unitLabel: 'سکه طلایی',
+      sourceLabel: 'دعوت‌نامه کارآگاهی کپی و پاداش دعوت دوست واریز شد!',
+      boxKind: 'gift',
+      flyCoinsOnClaim: true,
+    });
+  };
+
+  const handlePurchaseGear = (itemId: DetectiveGearItem['id']) => {
+    const verdict = evaluateGearPurchase(itemId, state);
+    if (!verdict.ok) {
+      soundEngine.playWrongBuzz();
+      showToastMessage(verdict.message);
+      return;
+    }
+
+    const item = verdict.item;
+    setState((prev) => ({
+      ...prev,
+      coins: Math.max(0, prev.coins - item.coinPrice),
+      hearts: item.grantFocusFull ? prev.maxHearts : prev.hearts,
+      freeClueVouchers: prev.freeClueVouchers + (item.grantClueVouchers ?? 0),
+      bonusWheelTickets: prev.bonusWheelTickets + (item.grantWheelTickets ?? 0),
+    }));
+
+    if (item.id === 'focus-refill-5') {
+      setCelebration({
+        mode: 'purchase',
+        rewardType: 'focus',
+        amount: MAX_HEARTS,
+        unitLabel: 'لامپ تمرکز کامل',
+        boxKind: 'gift',
+      });
+    } else if (item.id === 'clue-pack-3') {
+      setCelebration({
+        mode: 'purchase',
+        rewardType: 'clue_voucher',
+        amount: 3,
+        unitLabel: 'سرنخ رایگان',
+        boxKind: 'gift',
+      });
+    } else if (item.id === 'wheel-ticket-1') {
+      setCelebration({
+        mode: 'purchase',
+        rewardType: 'wheel_ticket',
+        amount: 1,
+        unitLabel: 'بلیت گردونه شانس',
+        boxKind: 'gift',
+      });
+    } else {
+      setCelebration({
+        mode: 'purchase',
+        rewardType: 'pro_pack',
+        amount: 2,
+        unitLabel: 'سرنخ رایگان',
+        secondaryLabel: 'به همراه شارژ کامل ۵ از ۵ لامپ تمرکز',
+        boxKind: 'chest',
+      });
+    }
+  };
+
+  /* ==================== REAL-MONEY MYKET COIN BUNDLES BRIDGE ==================== */
+
+  const handlePurchaseCoinBundle = async (productKey: MyketProductKey) => {
+    if (purchasingBundleKey) return;
+    const hasActiveGateway = Boolean(getAttachedNativeMyketBridge()) || simulateMyketPurchase;
+    if (hasActiveGateway) {
+      setPurchasingBundleKey(productKey);
+    }
+
+    const outcome = await initiateMyketBundlePurchase(productKey, {
+      simulateSuccess: simulateMyketPurchase,
+    });
+    setPurchasingBundleKey(null);
+
+    if (outcome.status === 'unavailable_in_browser') {
+      showToastMessage(outcome.message);
+      return;
+    }
+
+    if (outcome.status === 'failed') {
+      soundEngine.playWrongBuzz();
+      showToastMessage(outcome.message);
+      return;
+    }
+
+    // Verified payment confirmation ONLY -> grant coins + Fireworks & Thank-You Modal
+    setState((prev) => ({
+      ...prev,
+      coins: prev.coins + outcome.bundle.coins,
+    }));
+
+    setCelebration({
+      mode: 'purchase',
+      rewardType: 'coins',
+      amount: outcome.bundle.coins,
+      unitLabel: 'سکه طلایی',
+      customBadge: 'خرید امن مایکت',
+      customTitle: 'ممنون از خریدت کارآگاه!',
+      sourceLabel: `بسته «${outcome.bundle.title}» با تأیید درگاه مایکت به خزانه‌ت اضافه شد!`,
+      boxKind: 'chest',
+      flyCoinsOnClaim: true,
+    });
+  };
+
+  /* ==================== OPTIONAL CLOUD ACCOUNT & SAVE HANDLERS ==================== */
+
+  const handleAccountAuthSuccess = (result: Extract<AccountAuthResult, { ok: true }>) => {
+    setAccountModalMode(null);
+    setAccountSession(result.session);
+
+    const baseState = result.restoredSnapshot
+      ? mergeCloudSnapshotIntoPlayerState(state, result.restoredSnapshot)
+      : state;
+
+    const shouldGrantFirstTimeBonus = !baseState.accountLinkBonusClaimed;
+
+    if (shouldGrantFirstTimeBonus) {
+      const nextState: PlayerState = {
+        ...baseState,
+        coins: baseState.coins + ACCOUNT_LINK_BONUS_COINS,
+        accountLinkBonusClaimed: true,
+        cloudPromptDismissed: true,
+      };
+      setState(nextState);
+      syncCloudProgress(result.session, nextState).catch(() => {});
+
+      setCelebration({
+        mode: 'reward',
+        rewardType: 'coins',
+        amount: ACCOUNT_LINK_BONUS_COINS,
+        unitLabel: 'سکه هدیه',
+        customBadge: 'ذخیره ابری فعال شد',
+        customTitle: 'حساب کاربریت ثبت شد!',
+        sourceLabel: 'حساب کاربریت ثبت شد! پیشرفتت از الان امنه',
+        boxKind: 'gift',
+        flyCoinsOnClaim: true,
+      });
+    } else {
+      const nextState: PlayerState = {
+        ...baseState,
+        cloudPromptDismissed: true,
+      };
+      setState(nextState);
+      syncCloudProgress(result.session, nextState).catch(() => {});
+      soundEngine.playCoinClink();
+      showToastMessage('ورود موفق! پیشرفت و سکه‌هایت با ذخیره ابری همگام شد.');
+    }
+  };
+
+  const handleSyncCloudNow = async () => {
+    if (!accountSession || cloudSyncing) return;
+    setCloudSyncing(true);
+    const res = await syncCloudProgress(accountSession, state);
+    setCloudSyncing(false);
+
+    if (res.ok) {
+      setAccountSession((prev) => (prev ? { ...prev, lastSyncedAt: res.syncedAt } : null));
+      soundEngine.playCoinClink();
+      showToastMessage('ذخیره ابری با موفقیت همگام‌سازی شد!');
+    } else {
+      soundEngine.playWrongBuzz();
+      showToastMessage(res.error);
+    }
+  };
+
+  const handleLogoutAccount = () => {
+    logoutCloudAccount();
+    setAccountSession(null);
+    showToastMessage('از حساب کاربری خارج شدی؛ پیشرفت محلی تو همچنان محفوظ است.');
+  };
+
+  /* ==================== CASE GAMEPLAY HANDLERS ==================== */
+
+  const handleRecordQuestion = (
+    caseId: number,
+    question: string,
+    verdict: VerdictType,
+    hint: string | undefined,
+    source: 'gemini' | 'offline'
+  ) => {
+    const caseObj = allCases.find((c) => c.id === caseId);
+    if (!caseObj) return;
+
+    setState((prev) => {
+      const current = prev.cases[caseId] ?? createInitialCaseProgress(caseId);
+      const nextCount = Math.min(caseObj.maxQuestions, current.questionsUsed + 1);
+      return {
+        ...prev,
+        activeCaseId: caseId,
+        cases: {
+          ...prev.cases,
+          [caseId]: {
+            ...current,
+            questionsUsed: nextCount,
+            feed: [
+              ...current.feed,
+              {
+                id: `qa-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+                kind: 'qa',
+                question,
+                verdict,
+                hint,
+                questionNumber: nextCount,
+                maxQuestions: caseObj.maxQuestions,
+                source,
+              },
+            ],
+          },
+        },
+      };
+    });
+  };
+
+  const handleUnlockClue = (
+    caseId: number,
+    clueIndex: number,
+    cost: number,
+    text: string
+  ): boolean => {
+    const canUseFreeVoucher = state.freeClueVouchers > 0;
+    if (!canUseFreeVoucher && state.coins < cost) return false;
+
+    setState((prev) => {
+      const useVoucher = prev.freeClueVouchers > 0;
+      if (!useVoucher && prev.coins < cost) return prev;
+      const current = prev.cases[caseId] ?? createInitialCaseProgress(caseId);
+      if (current.unlockedClues.includes(clueIndex)) return prev;
+      return {
+        ...prev,
+        coins: useVoucher ? prev.coins : prev.coins - cost,
+        freeClueVouchers: useVoucher ? prev.freeClueVouchers - 1 : prev.freeClueVouchers,
+        cases: {
+          ...prev.cases,
+          [caseId]: {
+            ...current,
+            unlockedClues: [...current.unlockedClues, clueIndex].sort((a, b) => a - b),
+            feed: [
+              ...current.feed,
+              {
+                id: `clue-${caseId}-${clueIndex}-${Date.now()}`,
+                kind: 'clue',
+                clueIndex,
+                text,
+              },
+            ],
+          },
+        },
+      };
+    });
+
+    if (canUseFreeVoucher) {
+      showToastMessage('۱ سرنخ رایگان مصرف شد — هیچ سکه‌ای کم نشد!');
+    }
+    return true;
+  };
+
+  const handleRecordWrongVerdict = (caseId: number, attempt: string, feedback: string) => {
+    setState((prev) => {
+      const nextHearts = Math.max(0, prev.hearts - 1);
+      const current = prev.cases[caseId] ?? createInitialCaseProgress(caseId);
+      return {
+        ...prev,
+        hearts: nextHearts,
+        cases: {
+          ...prev.cases,
+          [caseId]: {
+            ...current,
+            wrongAttempts: (current.wrongAttempts ?? 0) + 1,
+            feed: [
+              ...current.feed,
+              {
+                id: `wrong-${Date.now()}`,
+                kind: 'wrong_answer',
+                attempt,
+                feedback,
+                remainingHearts: nextHearts,
+              },
+            ],
+          },
+        },
+      };
+    });
+  };
+
+  const handleSolveCase = (caseId: number): CaseSolveSummary => {
+    const caseObj = allCases.find((c) => c.id === caseId) ?? allCases[0];
+    const current = state.cases[caseId] ?? createInitialCaseProgress(caseId);
+    const wrongAttempts = current.wrongAttempts ?? 0;
+    const cluesUsed = current.unlockedClues.length;
+
+    const rewards = calculateCaseRewards(
+      caseObj,
+      current.questionsUsed,
+      cluesUsed,
+      current.solved,
+      wrongAttempts,
+      current.stars,
+      false
+    );
+
+    const updatedCases = {
+      ...state.cases,
+      [caseId]: {
+        ...current,
+        solved: true,
+        stars: Math.max(current.stars, rewards.stars),
+        coinsEarned: current.coinsEarned + rewards.coins,
+        xpEarned: current.xpEarned + rewards.xp,
+        clearedViaSolution: false,
+      },
+    };
+    const nextXp = state.xp + rewards.xp;
+    const nextUnlockedId = getNextUnlockedCaseId(
+      caseId,
+      {
+        xp: nextXp,
+        cases: updatedCases,
+      },
+      allCases
+    );
+
+    setState((prev) => ({
+      ...prev,
+      coins: prev.coins + rewards.coins,
+      xp: nextXp,
+      activeCaseId: nextUnlockedId,
+      cases: updatedCases,
+    }));
+
+    if (rewards.coins > 0) {
+      triggerCoinFly(0.5, 0.56, 8);
+    }
+
+    // Optional post-case interstitial (strictly Stage 3+ & 4-minute cooldown, never blocks gameplay)
+    triggerPostCaseInterstitialIfEligible(caseId, { simulateFailure: simulateAdFailure }).catch(
+      () => {}
+    );
+
+    return {
+      stars: rewards.stars,
+      coins: rewards.coins,
+      xp: rewards.xp,
+      nextCaseId: nextUnlockedId !== caseId ? nextUnlockedId : null,
+      questionsUsed: current.questionsUsed,
+      cluesUsed,
+      wrongAttempts,
+      isReplay: rewards.isReplay,
+      improvedStars: rewards.improvedStars,
+      clearedViaSolution: false,
+    };
+  };
+
+  const handleInstantSolveCase = (
+    caseId: number
+  ): { ok: true; summary: CaseSolveSummary } | { ok: false; message: string } => {
+    const caseObj = allCases.find((c) => c.id === caseId) ?? allCases[0];
+    const tier = caseObj.tier ?? getAssignedDifficultyTier(caseObj.id);
+    const cost = getInstantSolveCost(tier);
+
+    // Strictly Coins ONLY — never consumes Free Clue Vouchers
+    if (state.coins < cost) {
+      return {
+        ok: false,
+        message: 'سکه کافی نداری؛ از گردونه شانس یا ویدیوی جایزه‌دار سکه بگیر',
+      };
+    }
+
+    const current = state.cases[caseId] ?? createInitialCaseProgress(caseId);
+    const wrongAttempts = current.wrongAttempts ?? 0;
+    const cluesUsed = current.unlockedClues.length;
+
+    const rewards = calculateCaseRewards(
+      caseObj,
+      current.questionsUsed,
+      cluesUsed,
+      current.solved,
+      wrongAttempts,
+      current.stars,
+      true
+    );
+
+    const updatedCases = {
+      ...state.cases,
+      [caseId]: {
+        ...current,
+        solved: true,
+        stars: Math.max(current.stars, rewards.stars),
+        coinsEarned: current.coinsEarned + rewards.coins,
+        xpEarned: current.xpEarned + rewards.xp,
+        clearedViaSolution: true,
+      },
+    };
+    const nextXp = state.xp + rewards.xp;
+    const nextUnlockedId = getNextUnlockedCaseId(
+      caseId,
+      {
+        xp: nextXp,
+        cases: updatedCases,
+      },
+      allCases
+    );
+
+    setState((prev) => ({
+      ...prev,
+      coins: Math.max(0, prev.coins - cost) + rewards.coins,
+      xp: nextXp,
+      activeCaseId: nextUnlockedId,
+      cases: updatedCases,
+    }));
+
+    triggerPostCaseInterstitialIfEligible(caseId, { simulateFailure: simulateAdFailure }).catch(
+      () => {}
+    );
+
+    return {
+      ok: true,
+      summary: {
+        stars: rewards.stars,
+        coins: rewards.coins,
+        xp: rewards.xp,
+        nextCaseId: nextUnlockedId !== caseId ? nextUnlockedId : null,
+        questionsUsed: current.questionsUsed,
+        cluesUsed,
+        wrongAttempts,
+        isReplay: rewards.isReplay,
+        improvedStars: rewards.improvedStars,
+        clearedViaSolution: true,
+      },
+    };
+  };
+
+  const handleReplayCase = (caseId: number) => {
+    setState((prev) => {
+      const existing = prev.cases[caseId];
+      return {
+        ...prev,
+        cases: {
+          ...prev.cases,
+          [caseId]: {
+            ...createInitialCaseProgress(caseId),
+            solved: existing?.solved ?? false,
+            stars: existing?.stars ?? 0,
+            coinsEarned: existing?.coinsEarned ?? 0,
+            xpEarned: existing?.xpEarned ?? 0,
+            wrongAttempts: 0,
+            clearedViaSolution: false,
+          },
+        },
+      };
+    });
+  };
+
+  const handleRecoverHeartsWithCoins = (): boolean => {
+    if (state.coins < HEART_RECOVERY_COIN_COST) return false;
+    setState((prev) => ({
+      ...prev,
+      coins: prev.coins - HEART_RECOVERY_COIN_COST,
+      hearts: prev.maxHearts,
+    }));
+    showToastMessage('تمام ۵ لامپ تمرکز با سکه شارژ شد!');
+    return true;
+  };
+
+  /* ==================== CREATOR TEST PANEL & UPDATE MODAL ACTIONS ==================== */
+
+  const handleToggleSeasonTwoSimulation = () => {
+    const { nextStore, unlocked } = toggleSimulatedSeasonTwoUpdate(downloadedContent);
+    setDownloadedContent(nextStore);
+    if (unlocked) {
+      setSelectedSeason('s2');
+      showToastMessage('فصل ۲ «عمارت متروکه» با ۳ پرونده جدید باز شد!');
+    } else {
+      setSelectedSeason('s1');
+      if (openCaseId && openCaseId >= 100) {
+        setOpenCaseId(null);
+      }
+      showToastMessage('فصل ۲ دوباره به حالت قفل «به زودی...» بازگشت.');
+    }
+  };
+
+  const handleUpdateModalPrimary = () => {
+    if (!updateModal) return;
+    const isCompletedVariant = updateModal.variant === 'completed';
+    if (!updateModal.isPreview) {
+      markUpdateVersionSeen();
+    }
+    setUpdateModal(null);
+
+    if (isCompletedVariant) {
+      const firstSeasonTwo = allCases.find((c) => c.season === 2 && !state.cases[c.id]?.solved);
+      if (firstSeasonTwo) {
+        setSelectedSeason('s2');
+        setState((prev) => ({ ...prev, activeCaseId: firstSeasonTwo.id }));
+        setOpenCaseId(firstSeasonTwo.id);
+        return;
+      }
+      handleSelectTab('stages');
+      if (downloadedContent.seasonTwoUnlocked) {
+        setSelectedSeason('s2');
+      }
+    } else {
+      // Midway variant: immediately continue player's current unfinished active case
+      const target =
+        allCases.find((c) => c.id === state.activeCaseId && !state.cases[c.id]?.solved) ??
+        allCases.find((c) => !state.cases[c.id]?.solved) ??
+        allCases[0];
+      if (target) {
+        setOpenCaseId(target.id);
+      }
+    }
+  };
+
+  const handleUpdateModalSecondary = () => {
+    if (!updateModal) return;
+    const isMidway = updateModal.variant === 'midway';
+    if (!updateModal.isPreview) {
+      markUpdateVersionSeen();
+    }
+    setUpdateModal(null);
+
+    if (isMidway) {
+      handleSelectTab('stages');
+      if (downloadedContent.seasonTwoUnlocked) {
+        setSelectedSeason('s2');
+      }
+    }
+  };
+
+  const openCaseItem =
+    openCaseId != null ? allCases.find((c) => c.id === openCaseId) ?? null : null;
+
+  return (
+    <div
+      onPointerDown={handleFirstInteraction}
+      className="min-h-[100dvh] w-full bg-[#060911] flex items-center justify-center sm:py-4"
+    >
+      {/* Centered 9:16 Vertical Mobile Game Frame */}
+      <main
+        ref={mainFrameRef}
+        className="relative w-full sm:w-[412px] h-[100dvh] sm:h-[min(860px,calc(100dvh-2rem))] sapphire-backdrop sm:rounded-[34px] sm:border sm:border-[#263450] overflow-hidden flex flex-col shadow-[0_28px_88px_rgba(0,0,0,0.85)]"
+        aria-label="زاویه پنهان: با هوش مصنوعی"
+      >
+        <AnimatePresence mode="wait">
+          {showIntro ? (
+            <motion.div
+              key="intro"
+              initial={{ opacity: 0 }}
+              animate={{ opacity: 1 }}
+              exit={{ opacity: 0, scale: 1.03 }}
+              transition={{ duration: 0.28 }}
+              className="flex-1 flex flex-col overflow-hidden"
+            >
+              <IntroScreen onComplete={() => setShowIntro(false)} />
+            </motion.div>
+          ) : openCaseItem ? (
+            <motion.div
+              key={`case-${openCaseItem.id}`}
+              initial={{ opacity: 0, y: 24, scale: 0.98 }}
+              animate={{ opacity: 1, y: 0, scale: 1 }}
+              exit={{ opacity: 0, y: 16, scale: 0.98 }}
+              transition={{ type: 'spring', stiffness: 360, damping: 32 }}
+              className="flex-1 flex flex-col overflow-hidden"
+            >
+              <ActiveCaseScreen
+                caseItem={openCaseItem}
+                allCases={allCases}
+                seasonTwoTitle={downloadedContent.seasonTwoTitle}
+                progress={state.cases[openCaseItem.id] ?? createInitialCaseProgress(openCaseItem.id)}
+                state={state}
+                onBack={() => setOpenCaseId(null)}
+                onGoToShop={() => {
+                  setOpenCaseId(null);
+                  handleSelectTab('shop');
+                }}
+                onRecordQuestion={handleRecordQuestion}
+                onUnlockClue={handleUnlockClue}
+                onRecordWrongVerdict={handleRecordWrongVerdict}
+                onSolveCase={handleSolveCase}
+                onInstantSolveCase={handleInstantSolveCase}
+                onShowInsufficientCoinsToast={(msg) =>
+                  showToastMessage(msg, {
+                    label: 'فروشگاه',
+                    onClick: () => {
+                      setToast(null);
+                      setOpenCaseId(null);
+                      handleSelectTab('shop');
+                    },
+                  })
+                }
+                onRecoverHeartsWithCoins={handleRecoverHeartsWithCoins}
+                onRecoverHeartsWithVideo={() => handleRequestRewardedAd('heart_refill')}
+                onOpenNextCase={(nextId) => setOpenCaseId(nextId)}
+                onReplayCase={handleReplayCase}
+              />
+            </motion.div>
+          ) : (
+            <motion.div
+              key="main-tabs-shell"
+              initial={{ opacity: 0 }}
+              animate={{ opacity: 1 }}
+              exit={{ opacity: 0 }}
+              transition={{ duration: 0.2 }}
+              className="relative flex-1 flex flex-col overflow-hidden"
+            >
+              {/* PERSISTENT 64px TOP HUD */}
+              <TopHud
+                state={state}
+                coinImpactKey={coinImpactKey}
+                onOpenProfileModal={() => setProfileModalOpen(true)}
+                onGoToShop={() => handleSelectTab('shop')}
+                onTapFocusPill={() => {
+                  if (state.hearts < state.maxHearts) {
+                    handleRequestRewardedAd('heart_refill');
+                  } else {
+                    setProfileModalOpen(true);
+                  }
+                }}
+              />
+
+              {/* SMOOTH DIRECTIONAL SLIDE TAB TRANSITION */}
+              <AnimatePresence mode="wait" custom={tabDirection}>
+                <motion.div
+                  key={activeTab}
+                  custom={tabDirection}
+                  initial={{ opacity: 0, x: tabDirection * -32 }}
+                  animate={{ opacity: 1, x: 0 }}
+                  exit={{ opacity: 0, x: tabDirection * 24 }}
+                  transition={{ type: 'spring', stiffness: 380, damping: 34 }}
+                  className="flex-1 flex flex-col overflow-hidden"
+                >
+                  {activeTab === 'home' && (
+                    <HomeTab
+                      state={state}
+                      allCases={allCases}
+                      seasonTwoTitle={downloadedContent.seasonTwoTitle}
+                      isAccountLinked={Boolean(accountSession)}
+                      onOpenCase={(id) => {
+                        setState((prev) => ({ ...prev, activeCaseId: id }));
+                        setOpenCaseId(id);
+                      }}
+                      onGoToStages={(season) => {
+                        if (season) setSelectedSeason(season);
+                        handleSelectTab('stages');
+                      }}
+                      onOpenDailyStreakModal={() => setDailyStreakModalOpen(true)}
+                      onClaimDailyChest={handleClaimDailyChest}
+                      onOpenDoubleChestVideo={() => handleRequestRewardedAd('double_chest')}
+                      onOpenLuckyWheel={() => setLuckyWheelOpen(true)}
+                      onOpenAccountModal={() => setAccountModalMode('register')}
+                      onDismissCloudPrompt={() =>
+                        setState((prev) => ({ ...prev, cloudPromptDismissed: true }))
+                      }
+                    />
+                  )}
+
+                  {activeTab === 'stages' && (
+                    <StagesTab
+                      state={state}
+                      allCases={allCases}
+                      seasonTwoUnlocked={downloadedContent.seasonTwoUnlocked}
+                      seasonTwoTitle={downloadedContent.seasonTwoTitle}
+                      selectedSeason={selectedSeason}
+                      onSelectSeason={setSelectedSeason}
+                      onOpenCase={(id) => {
+                        setState((prev) => ({ ...prev, activeCaseId: id }));
+                        setOpenCaseId(id);
+                      }}
+                      onNotifySeasonTwo={handleNotifySeasonTwo}
+                    />
+                  )}
+
+                  {activeTab === 'shop' && (
+                    <ShopTab
+                      state={state}
+                      adLoadingPlacement={adLoadingPlacement}
+                      purchasingBundleKey={purchasingBundleKey}
+                      onStartRewardVideo={(kind) => handleRequestRewardedAd(kind)}
+                      onRedeemReferralCode={handleRedeemReferralCode}
+                      onSimulateInviteShare={handleSimulateInviteShare}
+                      onOpenLuckyWheel={() => setLuckyWheelOpen(true)}
+                      onPurchaseGear={handlePurchaseGear}
+                      onPurchaseCoinBundle={handlePurchaseCoinBundle}
+                    />
+                  )}
+                </motion.div>
+              </AnimatePresence>
+
+              {/* SIGNATURE FLOATING ASYMMETRIC GAME DOCK */}
+              <BottomNav activeTab={activeTab} onSelectTab={handleSelectTab} />
+            </motion.div>
+          )}
+        </AnimatePresence>
+
+        {/* Global Overlays */}
+        {dailyStreakModalOpen && (
+          <DailyStreakModal
+            state={state}
+            onClaimDailyChest={handleClaimDailyChest}
+            onOpenDoubleChestVideo={() => handleRequestRewardedAd('double_chest')}
+            onClose={() => setDailyStreakModalOpen(false)}
+          />
+        )}
+
+        {luckyWheelOpen && (
+          <LuckyWheelModal
+            state={state}
+            adLoading={adLoadingPlacement === 'rewarded_wheel_bonus_spin'}
+            videoSpinTriggerKey={videoSpinTriggerKey}
+            onSpinStart={handleWheelSpinStart}
+            onSpinComplete={handleWheelSpinComplete}
+            onRequestVideoBonusSpin={() => handleRequestRewardedAd('wheel_bonus')}
+            onClose={() => setLuckyWheelOpen(false)}
+          />
+        )}
+
+        {tutorialOpen && (
+          <TutorialModal
+            onClose={() => {
+              setTutorialOpen(false);
+              setState((prev) => ({ ...prev, tutorialSeen: true }));
+            }}
+          />
+        )}
+
+        {profileModalOpen && (
+          <ProfileSettingsModal
+            state={state}
+            allCases={allCases}
+            contentVersion={downloadedContent.version}
+            seasonTwoUnlocked={downloadedContent.seasonTwoUnlocked}
+            segmentSnapshot={segmentSnapshot}
+            adStatusLabel={getAdBridgeStatusLabelFa()}
+            myketBillingStatusLabel={getMyketBillingStatusLabelFa(simulateMyketPurchase)}
+            simulateAdFailure={simulateAdFailure}
+            simulateMyketPurchase={simulateMyketPurchase}
+            accountSession={accountSession}
+            cloudSyncing={cloudSyncing}
+            onOpenAccountModal={(mode = 'register') => setAccountModalMode(mode)}
+            onSyncCloudNow={handleSyncCloudNow}
+            onLogoutAccount={handleLogoutAccount}
+            onToggleSimulateAdFailure={() => setSimulateAdFailure((v) => !v)}
+            onToggleSimulateMyketPurchase={() => setSimulateMyketPurchase((v) => !v)}
+            onPreviewModalA={() =>
+              setUpdateModal({
+                variant: 'completed',
+                seasonOrStageName: downloadedContent.seasonTwoTitle,
+                addedCount: 3,
+                activeCaseLabel: segmentSnapshot.activeCaseTitle,
+                isPreview: true,
+              })
+            }
+            onPreviewModalB={() =>
+              setUpdateModal({
+                variant: 'midway',
+                seasonOrStageName: downloadedContent.seasonTwoTitle,
+                addedCount: 3,
+                activeCaseLabel: segmentSnapshot.activeCaseTitle,
+                isPreview: true,
+              })
+            }
+            onToggleSeasonTwoSimulation={handleToggleSeasonTwoSimulation}
+            onChangeAiMode={(mode: AiMode) =>
+              setState((prev) => ({ ...prev, aiMode: mode }))
+            }
+            onChangeAudio={(audio: AudioSettings) =>
+              setState((prev) => ({ ...prev, audio }))
+            }
+            onOpenTutorial={() => setTutorialOpen(true)}
+            onResetProgress={() => {
+              const fresh = createInitialPlayerState();
+              setState(fresh);
+              setOpenCaseId(null);
+              handleSelectTab('home');
+              showToastMessage('تمام پیشرفت پرونده‌ها به حالت اولیه بازنشانی شد.');
+            }}
+            onClose={() => setProfileModalOpen(false)}
+          />
+        )}
+
+        {accountModalMode && (
+          <AccountModal
+            state={state}
+            initialMode={accountModalMode}
+            onAuthSuccess={handleAccountAuthSuccess}
+            onClose={() => setAccountModalMode(null)}
+          />
+        )}
+
+        {updateModal && (
+          <UpdateAnnouncementModal
+            config={updateModal}
+            onPrimaryAction={handleUpdateModalPrimary}
+            onSecondaryAction={handleUpdateModalSecondary}
+          />
+        )}
+
+        {videoOverlay && (
+          <RewardVideoOverlay
+            config={videoOverlay}
+            onComplete={handleCompleteRewardVideo}
+            onCancel={handleCancelRewardVideo}
+          />
+        )}
+
+        {celebration && (
+          <CelebrationModal
+            config={celebration}
+            onClaimAndClose={() => {
+              const shouldFly = Boolean(celebration.flyCoinsOnClaim);
+              setCelebration(null);
+              if (shouldFly) {
+                triggerCoinFly(0.5, 0.52, 8);
+              }
+            }}
+          />
+        )}
+
+        {/* Coin Fly Celebration Overlay */}
+        <CoinFlyOverlay
+          bursts={coinBursts}
+          containerRef={mainFrameRef}
+          onBurstImpact={handleBurstImpact}
+          onBurstDone={handleBurstDone}
+        />
+
+        {/* Soft Rounded Tactile Toast Pill (supports optional quick action button) */}
+        <AnimatePresence>
+          {toast && (
+            <motion.div
+              initial={{ opacity: 0, y: -18, scale: 0.95 }}
+              animate={{ opacity: 1, y: 0, scale: 1 }}
+              exit={{ opacity: 0, y: -14, scale: 0.96 }}
+              transition={{ type: 'spring', stiffness: 420, damping: 28 }}
+              role="status"
+              data-testid="global-toast"
+              className={`absolute top-[72px] left-4 right-4 z-[60] rounded-[18px] bg-[#1D273D] border border-[#F59E0B]/70 px-4 py-3 text-xs font-extrabold leading-[1.7] text-[#F8FAFC] shadow-[0_12px_28px_rgba(3,6,14,0.85)] break-words ${
+                toast.action
+                  ? 'flex items-center justify-between gap-2.5 text-right pointer-events-auto'
+                  : 'text-center pointer-events-none'
+              }`}
+            >
+              <span className="flex-1 min-w-0">{toast.message}</span>
+              {toast.action && (
+                <button
+                  type="button"
+                  onClick={() => {
+                    soundEngine.playClick();
+                    toast.action?.onClick();
+                  }}
+                  className="btn-3d btn-3d-amber h-[34px] px-3.5 rounded-[11px] text-[11px] font-black shrink-0 cursor-pointer whitespace-nowrap"
+                >
+                  {toast.action.label}
+                </button>
+              )}
+            </motion.div>
+          )}
+        </AnimatePresence>
+      </main>
+    </div>
+  );
+}
+

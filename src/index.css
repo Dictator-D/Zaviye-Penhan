@@ -1,0 +1,278 @@
+@import "tailwindcss";
+
+@theme {
+  --font-sans: "Vazirmatn", ui-sans-serif, system-ui, -apple-system, sans-serif;
+  --color-sapphire: #0B101B;
+  --color-navy-card: #151D2E;
+  --color-navy-inner: #1D273D;
+  --color-navy-highlight: #263450;
+  --color-amber-action: #F59E0B;
+  --color-amber-lip: #B45309;
+  --color-mint-teal: #14B8A6;
+  --color-mint-lip: #0F766E;
+  --color-coral-rose: #F43F5E;
+  --color-coral-lip: #BE123C;
+  --color-gold-top: #FBBF24;
+  --color-gold-bottom: #D97706;
+  --color-soft-white: #F8FAFC;
+  --color-cool-mist: #94A3B8;
+}
+
+@layer base {
+  html,
+  body {
+    font-family: "Vazirmatn", ui-sans-serif, system-ui, -apple-system, sans-serif;
+    background-color: #0B101B;
+    color: #F8FAFC;
+    overscroll-behavior: none;
+    -webkit-tap-highlight-color: transparent;
+  }
+
+  button,
+  input,
+  textarea {
+    font-family: inherit;
+  }
+}
+
+.tabular-nums {
+  font-variant-numeric: tabular-nums;
+}
+
+/* Deep Midnight Sapphire backdrop with soft top-center ambient light */
+.sapphire-backdrop {
+  background-color: #0B101B;
+  background-image: radial-gradient(
+    ellipse 85% 42% at 50% -4%,
+    rgba(38, 59, 98, 0.42) 0%,
+    rgba(21, 29, 46, 0.16) 52%,
+    rgba(11, 16, 27, 0) 100%
+  );
+}
+
+/* Elevated Slate Navy Tactile Card */
+.game-card {
+  background-color: #151D2E;
+  border: 1px solid rgba(38, 52, 80, 0.72);
+  border-top-color: #263450;
+  box-shadow: 0 12px 28px -8px rgba(4, 7, 15, 0.65), inset 0 1px 0 rgba(248, 250, 252, 0.04);
+}
+
+/* 3D Pushable Tactile Buttons — 4px solid bottom lip that physically depresses 3px */
+.btn-3d {
+  position: relative;
+  transition: transform 90ms cubic-bezier(0.22, 1, 0.36, 1),
+    box-shadow 90ms cubic-bezier(0.22, 1, 0.36, 1),
+    filter 140ms ease;
+  will-change: transform;
+}
+
+.btn-3d-amber {
+  background: linear-gradient(180deg, #FBBF24 0%, #F59E0B 100%);
+  color: #0B101B;
+  box-shadow: 0 4px 0 #B45309, 0 8px 18px -4px rgba(4, 7, 15, 0.55);
+}
+.btn-3d-amber:hover:not(:disabled) {
+  filter: brightness(1.04);
+}
+.btn-3d-amber:active:not(:disabled) {
+  transform: translateY(3px) scale(0.985);
+  box-shadow: 0 1px 0 #B45309, 0 3px 8px -2px rgba(4, 7, 15, 0.5);
+}
+
+.btn-3d-mint {
+  background: linear-gradient(180deg, #2DD4BF 0%, #14B8A6 100%);
+  color: #0B101B;
+  box-shadow: 0 4px 0 #0F766E, 0 8px 18px -4px rgba(4, 7, 15, 0.55);
+}
+.btn-3d-mint:hover:not(:disabled) {
+  filter: brightness(1.04);
+}
+.btn-3d-mint:active:not(:disabled) {
+  transform: translateY(3px) scale(0.985);
+  box-shadow: 0 1px 0 #0F766E, 0 3px 8px -2px rgba(4, 7, 15, 0.5);
+}
+
+.btn-3d-coral {
+  background: linear-gradient(180deg, #FB7185 0%, #F43F5E 100%);
+  color: #F8FAFC;
+  box-shadow: 0 4px 0 #BE123C, 0 8px 18px -4px rgba(4, 7, 15, 0.55);
+}
+.btn-3d-coral:active:not(:disabled) {
+  transform: translateY(3px) scale(0.985);
+  box-shadow: 0 1px 0 #BE123C, 0 3px 8px -2px rgba(4, 7, 15, 0.5);
+}
+
+.btn-3d-navy {
+  background: linear-gradient(180deg, #24314D 0%, #1D273D 100%);
+  color: #F8FAFC;
+  box-shadow: 0 4px 0 #101726, 0 8px 16px -4px rgba(4, 7, 15, 0.5);
+}
+.btn-3d-navy:hover:not(:disabled) {
+  filter: brightness(1.08);
+}
+.btn-3d-navy:active:not(:disabled) {
+  transform: translateY(3px) scale(0.985);
+  box-shadow: 0 1px 0 #101726, 0 3px 6px -2px rgba(4, 7, 15, 0.45);
+}
+
+/* Soft Sheen Sweep every 4 seconds on primary hero CTA */
+@keyframes buttonSheen {
+  0% {
+    transform: translateX(150%) skewX(-22deg);
+  }
+  32%, 100% {
+    transform: translateX(-180%) skewX(-22deg);
+  }
+}
+
+.sheen-sweep {
+  position: relative;
+  overflow: hidden;
+}
+
+.sheen-sweep::after {
+  content: "";
+  position: absolute;
+  inset: 0;
+  width: 38%;
+  background: linear-gradient(
+    90deg,
+    transparent 0%,
+    rgba(255, 255, 255, 0.36) 50%,
+    transparent 100%
+  );
+  pointer-events: none;
+  transform: translateX(150%) skewX(-22deg);
+  animation: buttonSheen 4s cubic-bezier(0.22, 1, 0.36, 1) infinite;
+}
+
+/* Coin diagonal shine sweep */
+@keyframes coinShine {
+  0%, 66%, 100% {
+    opacity: 0;
+    transform: translateX(12px);
+  }
+  80% {
+    opacity: 0.78;
+    transform: translateX(-12px);
+  }
+}
+
+.coin-shine {
+  animation: coinShine 3.8s ease-in-out infinite;
+}
+
+/* Scrollbar styling */
+.noir-scroll::-webkit-scrollbar {
+  width: 4px;
+  height: 4px;
+}
+
+.noir-scroll::-webkit-scrollbar-track {
+  background: transparent;
+}
+
+.noir-scroll::-webkit-scrollbar-thumb {
+  background: #263450;
+  border-radius: 9999px;
+}
+
+.noir-scroll-hidden::-webkit-scrollbar {
+  display: none;
+}
+.noir-scroll-hidden {
+  -ms-overflow-style: none;
+  scrollbar-width: none;
+}
+
+/* Intro atmospheric animations */
+@keyframes dustFloat {
+  0% {
+    transform: translate3d(0, 0, 0);
+    opacity: 0;
+  }
+  20% {
+    opacity: 0.55;
+  }
+  80% {
+    opacity: 0.35;
+  }
+  100% {
+    transform: translate3d(18px, -48px, 0);
+    opacity: 0;
+  }
+}
+
+@keyframes spotlightSweep {
+  0% {
+    transform: rotate(-18deg) translateX(-14%);
+    opacity: 0.3;
+  }
+  50% {
+    transform: rotate(-8deg) translateX(8%);
+    opacity: 0.48;
+  }
+  100% {
+    transform: rotate(-18deg) translateX(-14%);
+    opacity: 0.3;
+  }
+}
+
+@keyframes screenShake {
+  0%, 100% { transform: translate3d(0, 0, 0); }
+  15% { transform: translate3d(-5px, 3px, 0); }
+  30% { transform: translate3d(5px, -4px, 0); }
+  45% { transform: translate3d(-4px, -2px, 0); }
+  60% { transform: translate3d(3px, 3px, 0); }
+  75% { transform: translate3d(-2px, 1px, 0); }
+}
+
+@keyframes softShake {
+  0%, 100% { transform: translate3d(0, 0, 0); }
+  20% { transform: translate3d(-6px, 0, 0); }
+  40% { transform: translate3d(6px, 0, 0); }
+  60% { transform: translate3d(-4px, 0, 0); }
+  80% { transform: translate3d(4px, 0, 0); }
+}
+
+.animate-dust {
+  animation: dustFloat var(--dur, 7s) ease-in-out var(--delay, 0s) infinite;
+}
+
+.animate-spotlight {
+  animation: spotlightSweep 9s ease-in-out infinite;
+}
+
+.animate-screen-shake {
+  animation: screenShake 0.44s cubic-bezier(0.36, 0.07, 0.19, 0.97) both;
+}
+
+.animate-soft-shake {
+  animation: softShake 0.36s cubic-bezier(0.36, 0.07, 0.19, 0.97) both;
+}
+
+@keyframes dashMarch {
+  from {
+    stroke-dashoffset: 24;
+  }
+  to {
+    stroke-dashoffset: 0;
+  }
+}
+
+.animate-dash-march {
+  animation: dashMarch 1.8s linear infinite;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .animate-dust,
+  .animate-spotlight,
+  .animate-screen-shake,
+  .animate-soft-shake,
+  .sheen-sweep::after,
+  .coin-shine,
+  .animate-dash-march {
+    animation: none !important;
+  }
+}
