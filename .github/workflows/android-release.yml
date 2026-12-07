@@ -41,16 +41,22 @@ jobs:
       - name: Restore release keystore from GitHub Secrets
         env:
           ZAVIYE_KEYSTORE_BASE64: ${{ secrets.ZAVIYE_KEYSTORE_BASE64 }}
+          ZAVIYE_KEYSTORE_KEY: ${{ secrets.ZAVIYE_KEYSTORE_KEY }}
           ZAVIYE_STORE_PASSWORD: ${{ secrets.ZAVIYE_STORE_PASSWORD }}
           ZAVIYE_KEY_PASSWORD: ${{ secrets.ZAVIYE_KEY_PASSWORD }}
           ZAVIYE_KEY_ALIAS: ${{ secrets.ZAVIYE_KEY_ALIAS }}
         run: |
-          for v in ZAVIYE_KEYSTORE_BASE64 ZAVIYE_STORE_PASSWORD ZAVIYE_KEY_PASSWORD ZAVIYE_KEY_ALIAS; do
+          for v in ZAVIYE_STORE_PASSWORD ZAVIYE_KEY_PASSWORD ZAVIYE_KEY_ALIAS; do
             if [ -z "${!v}" ]; then echo "::error::Missing GitHub secret $v"; exit 1; fi
           done
-          CLEAN=$(printf '%s' "$ZAVIYE_KEYSTORE_BASE64" | tr -d ' \r\n\t')
-          echo "keystore secret: ${#CLEAN} base64 chars (expected 3624)"
-          printf '%s' "$CLEAN" | base64 -d > "$RUNNER_TEMP/zaviye-release.jks" || { echo "::error::ZAVIYE_KEYSTORE_BASE64 is not valid base64 - re-save the secret"; exit 1; }
+          if [ -n "$ZAVIYE_KEYSTORE_KEY" ] && [ -f android/keystore/release.jks.enc ]; then
+            printf '%s' "$ZAVIYE_KEYSTORE_KEY" | tr -d ' \r\n' > "$RUNNER_TEMP/ksk"
+            openssl enc -d -aes-256-cbc -pbkdf2 -iter 200000 -in android/keystore/release.jks.enc -out "$RUNNER_TEMP/zaviye-release.jks" -pass file:"$RUNNER_TEMP/ksk" || { echo "::error::ZAVIYE_KEYSTORE_KEY cannot decrypt keystore"; exit 1; }
+            rm -f "$RUNNER_TEMP/ksk"
+          else
+            CLEAN=$(printf '%s' "$ZAVIYE_KEYSTORE_BASE64" | tr -d ' \r\n\t')
+            printf '%s' "$CLEAN" | base64 -d > "$RUNNER_TEMP/zaviye-release.jks" || { echo "::error::ZAVIYE_KEYSTORE_BASE64 is not valid base64"; exit 1; }
+          fi
           echo "keystore sha256 prefix: $(sha256sum "$RUNNER_TEMP/zaviye-release.jks" | cut -c1-12) (expected 4e88b209abf0)"
           keytool -list -keystore "$RUNNER_TEMP/zaviye-release.jks" -storetype PKCS12 -storepass "$ZAVIYE_STORE_PASSWORD" -alias "$ZAVIYE_KEY_ALIAS" >/dev/null || { echo "::error::Keystore password or alias secret is wrong"; exit 1; }
           {
