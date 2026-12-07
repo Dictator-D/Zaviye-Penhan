@@ -1,0 +1,407 @@
+package ir.zaviyepenhan.game;
+
+import android.Manifest;
+import android.content.pm.PackageManager;
+import android.os.Build;
+import android.util.Log;
+
+import androidx.annotation.NonNull;
+import androidx.core.content.ContextCompat;
+
+import com.getcapacitor.JSObject;
+import com.getcapacitor.Plugin;
+import com.getcapacitor.PluginCall;
+import com.getcapacitor.PluginMethod;
+import com.getcapacitor.annotation.CapacitorPlugin;
+
+import java.util.Arrays;
+import java.util.List;
+import java.util.UUID;
+
+import ir.myket.billingclient.IabHelper;
+import ir.myket.billingclient.util.IabResult;
+import ir.myket.billingclient.util.Purchase;
+import ir.tapsell.mediation.Tapsell;
+import ir.tapsell.mediation.ad.AdStateListener;
+import ir.tapsell.mediation.ad.request.RequestResultListener;
+import ir.tapsell.mediation.ad.show.AdShowCompletionState;
+
+/**
+ * Native bridge for «زاویه پنهان»:
+ *  - Tapsell rewarded + interstitial ads (no banners)
+ *  - Myket In-App Billing for the 4 coin bundles (consumables)
+ *  - Player-segment based notifications (WorkManager, no Google services required)
+ *
+ * The web layer (src/native/androidBridges.ts) exposes these as
+ * window.ZaviehAdBridge and window.ZaviehMyketBilling, which the existing
+ * adManager.ts / myketBilling.ts already look for — no UI changes needed.
+ */
+@CapacitorPlugin(name = "ZaviehNative")
+public class ZaviehNativePlugin extends Plugin {
+
+    private static final String TAG = "ZaviehNative";
+    private static final List<String> COIN_SKUS =
+            Arrays.asList("coins_500", "coins_1500", "coins_4000", "coins_10000");
+    private static final int RESPONSE_ITEM_ALREADY_OWNED = 7;
+
+    // ---- Ads ----
+    private boolean tapsellReady = false;
+    private String cachedRewardedAdId = null;
+    private String cachedInterstitialAdId = null;
+
+    // ---- Billing ----
+    private IabHelper iabHelper = null;
+    private boolean billingReady = false;
+    private boolean billingSetupFinished = false;
+
+    @Override
+    public void load() {
+        initTapsell();
+        initBilling();
+        ZaviehNotificationWorker.schedule(getContext());
+    }
+
+    @Override
+    protected void handleOnDestroy() {
+        try {
+            if (iabHelper != null) iabHelper.dispose();
+        } catch (Exception ignored) {
+        }
+        iabHelper = null;
+        super.handleOnDestroy();
+    }
+
+    private static boolean has(String v) {
+        return v != null && !v.trim().isEmpty();
+    }
+
+    // =====================================================================
+    // Config
+    // =====================================================================
+    @PluginMethod
+    public void getConfig(PluginCall call) {
+        JSObject ret = new JSObject();
+        ret.put("adsConfigured", has(BuildConfig.TAPSELL_APP_KEY) && has(BuildConfig.TAPSELL_REWARDED_ZONE_ID));
+        ret.put("interstitialConfigured", has(BuildConfig.TAPSELL_APP_KEY) && has(BuildConfig.TAPSELL_INTERSTITIAL_ZONE_ID));
+        ret.put("billingConfigured", has(BuildConfig.MYKET_RSA_PUBLIC_KEY));
+        ret.put("versionName", BuildConfig.VERSION_NAME);
+        call.resolve(ret);
+    }
+
+    // =====================================================================
+    // Tapsell ads
+    // =====================================================================
+    private void initTapsell() {
+        if (!has(BuildConfig.TAPSELL_APP_KEY)) return;
+        try {
+            Tapsell.initialize(getContext().getApplicationContext());
+            tapsellReady = true;
+            preloadRewarded();
+            preloadInterstitial();
+        } catch (Throwable t) {
+            Log.w(TAG, "Tapsell init failed", t);
+            tapsellReady = false;
+        }
+    }
+
+    private void preloadRewarded() {
+        if (!tapsellReady || !has(BuildConfig.TAPSELL_REWARDED_ZONE_ID)) return;
+        try {
+            Tapsell.requestRewardedAd(BuildConfig.TAPSELL_REWARDED_ZONE_ID, new RequestResultListener() {
+                @Override
+                public void onSuccess(@NonNull String adId) {
+                    cachedRewardedAdId = adId;
+                }
+
+                @Override
+                public void onFailure(@NonNull String message) {
+                    cachedRewardedAdId = null;
+                }
+            });
+        } catch (Throwable t) {
+            Log.w(TAG, "rewarded preload failed", t);
+        }
+    }
+
+    private void preloadInterstitial() {
+        if (!tapsellReady || !has(BuildConfig.TAPSELL_INTERSTITIAL_ZONE_ID)) return;
+        try {
+            Tapsell.requestInterstitialAd(BuildConfig.TAPSELL_INTERSTITIAL_ZONE_ID, new RequestResultListener() {
+                @Override
+                public void onSuccess(@NonNull String adId) {
+                    cachedInterstitialAdId = adId;
+                }
+
+                @Override
+                public void onFailure(@NonNull String message) {
+                    cachedInterstitialAdId = null;
+                }
+            });
+        } catch (Throwable t) {
+            Log.w(TAG, "interstitial preload failed", t);
+        }
+    }
+
+    private void resolveAd(PluginCall call, boolean completed, String reason) {
+        JSObject ret = new JSObject();
+        ret.put("completed", completed);
+        ret.put("reason", reason);
+        call.resolve(ret);
+    }
+
+    @PluginMethod
+    public void showRewarded(final PluginCall call) {
+        if (!tapsellReady || !has(BuildConfig.TAPSELL_REWARDED_ZONE_ID)) {
+            resolveAd(call, false, "load_failed");
+            return;
+        }
+        if (cachedRewardedAdId != null) {
+            String id = cachedRewardedAdId;
+            cachedRewardedAdId = null;
+            displayRewarded(call, id);
+            return;
+        }
+        try {
+            Tapsell.requestRewardedAd(BuildConfig.TAPSELL_REWARDED_ZONE_ID, new RequestResultListener() {
+                @Override
+                public void onSuccess(@NonNull String adId) {
+                    displayRewarded(call, adId);
+                }
+
+                @Override
+                public void onFailure(@NonNull String message) {
+                    resolveAd(call, false, "load_failed");
+                }
+            });
+        } catch (Throwable t) {
+            resolveAd(call, false, "load_failed");
+        }
+    }
+
+    private void displayRewarded(final PluginCall call, final String adId) {
+        getActivity().runOnUiThread(() -> {
+            final boolean[] rewarded = {false};
+            final boolean[] done = {false};
+            try {
+                Tapsell.showRewardedAd(adId, getActivity(), new AdStateListener.Rewarded() {
+                    @Override
+                    public void onAdImpression() {
+                    }
+
+                    @Override
+                    public void onAdClicked() {
+                    }
+
+                    @Override
+                    public void onRewarded() {
+                        rewarded[0] = true;
+                    }
+
+                    @Override
+                    public void onAdClosed(@NonNull AdShowCompletionState state) {
+                        if (done[0]) return;
+                        done[0] = true;
+                        boolean ok = rewarded[0] || state == AdShowCompletionState.COMPLETED;
+                        resolveAd(call, ok, ok ? "completed" : "dismissed_early");
+                        preloadRewarded();
+                    }
+
+                    @Override
+                    public void onAdFailed(@NonNull String message) {
+                        if (done[0]) return;
+                        done[0] = true;
+                        resolveAd(call, false, "load_failed");
+                        preloadRewarded();
+                    }
+                });
+            } catch (Throwable t) {
+                if (!done[0]) {
+                    done[0] = true;
+                    resolveAd(call, false, "load_failed");
+                }
+            }
+        });
+    }
+
+    @PluginMethod
+    public void showInterstitial(final PluginCall call) {
+        if (!tapsellReady || !has(BuildConfig.TAPSELL_INTERSTITIAL_ZONE_ID) || cachedInterstitialAdId == null) {
+            // Never block gameplay waiting for an interstitial; just warm the cache for next time.
+            preloadInterstitial();
+            resolveAd(call, false, "load_failed");
+            return;
+        }
+        final String adId = cachedInterstitialAdId;
+        cachedInterstitialAdId = null;
+        getActivity().runOnUiThread(() -> {
+            final boolean[] done = {false};
+            try {
+                Tapsell.showInterstitialAd(adId, getActivity(), new AdStateListener.Interstitial() {
+                    @Override
+                    public void onAdImpression() {
+                    }
+
+                    @Override
+                    public void onAdClicked() {
+                    }
+
+                    @Override
+                    public void onAdClosed(@NonNull AdShowCompletionState state) {
+                        if (done[0]) return;
+                        done[0] = true;
+                        resolveAd(call, true, "completed");
+                        preloadInterstitial();
+                    }
+
+                    @Override
+                    public void onAdFailed(@NonNull String message) {
+                        if (done[0]) return;
+                        done[0] = true;
+                        resolveAd(call, false, "load_failed");
+                        preloadInterstitial();
+                    }
+                });
+            } catch (Throwable t) {
+                if (!done[0]) {
+                    done[0] = true;
+                    resolveAd(call, false, "load_failed");
+                }
+            }
+        });
+    }
+
+    // =====================================================================
+    // Myket In-App Billing
+    // =====================================================================
+    private void initBilling() {
+        if (!has(BuildConfig.MYKET_RSA_PUBLIC_KEY)) {
+            billingSetupFinished = true;
+            return;
+        }
+        try {
+            iabHelper = new IabHelper(getContext(), BuildConfig.MYKET_RSA_PUBLIC_KEY);
+            iabHelper.enableDebugLogging(BuildConfig.DEBUG, "MyketBilling");
+            iabHelper.startSetup(result -> {
+                billingSetupFinished = true;
+                billingReady = result != null && result.isSuccess();
+                if (!billingReady) Log.w(TAG, "Myket setup failed: " + (result != null ? result.getMessage() : "null"));
+            });
+        } catch (Throwable t) {
+            Log.w(TAG, "Myket init failed", t);
+            billingSetupFinished = true;
+            billingReady = false;
+        }
+    }
+
+    private void resolvePurchase(PluginCall call, boolean ok, String reason, Purchase p) {
+        JSObject ret = new JSObject();
+        ret.put("purchased", ok);
+        ret.put("verified", ok);
+        ret.put("reason", reason);
+        if (p != null) {
+            ret.put("orderId", p.getOrderId());
+            ret.put("purchaseToken", p.getToken());
+        }
+        call.resolve(ret);
+    }
+
+    /** Consume first, then report success — the game credits coins only after consume succeeds. */
+    private void consumeAndResolve(final PluginCall call, final Purchase purchase) {
+        try {
+            iabHelper.consumeAsync(purchase, (consumed, result) -> {
+                if (result != null && result.isSuccess()) {
+                    resolvePurchase(call, true, "verified", consumed != null ? consumed : purchase);
+                } else {
+                    resolvePurchase(call, false, "failed", null);
+                }
+            });
+        } catch (Throwable t) {
+            resolvePurchase(call, false, "failed", null);
+        }
+    }
+
+    /** Recover a paid-but-unconsumed purchase of the same SKU (e.g. app was killed after payment). */
+    private void recoverOwned(final PluginCall call, final String sku) {
+        try {
+            iabHelper.queryInventoryAsync(false, COIN_SKUS, (result, inventory) -> {
+                if (result == null || result.isFailure() || inventory == null) {
+                    resolvePurchase(call, false, "failed", null);
+                    return;
+                }
+                Purchase owned = inventory.getPurchase(sku);
+                if (owned == null) {
+                    resolvePurchase(call, false, "failed", null);
+                    return;
+                }
+                consumeAndResolve(call, owned);
+            });
+        } catch (Throwable t) {
+            resolvePurchase(call, false, "failed", null);
+        }
+    }
+
+    @PluginMethod
+    public void purchase(final PluginCall call) {
+        final String sku = call.getString("sku", "");
+        if (!COIN_SKUS.contains(sku)) {
+            resolvePurchase(call, false, "failed", null);
+            return;
+        }
+        if (iabHelper == null || !billingSetupFinished || !billingReady) {
+            resolvePurchase(call, false, "failed", null);
+            return;
+        }
+        final String payload = UUID.randomUUID().toString();
+        getActivity().runOnUiThread(() -> {
+            try {
+                iabHelper.launchPurchaseFlow(getActivity(), sku, (IabResult result, Purchase purchase) -> {
+                    if (result != null && result.getResponse() == RESPONSE_ITEM_ALREADY_OWNED) {
+                        recoverOwned(call, sku);
+                        return;
+                    }
+                    if (result == null || result.isFailure() || purchase == null) {
+                        resolvePurchase(call, false, "cancelled", null);
+                        return;
+                    }
+                    if (!sku.equals(purchase.getSku()) || !payload.equals(purchase.getDeveloperPayload())) {
+                        resolvePurchase(call, false, "failed", null);
+                        return;
+                    }
+                    consumeAndResolve(call, purchase);
+                }, payload);
+            } catch (Throwable t) {
+                Log.w(TAG, "launchPurchaseFlow failed", t);
+                resolvePurchase(call, false, "failed", null);
+            }
+        });
+    }
+
+    // =====================================================================
+    // Player segment -> targeted notifications
+    // =====================================================================
+    @PluginMethod
+    public void updateSegment(PluginCall call) {
+        String segment = call.getString("segment", "active_midway");
+        String title = call.getString("activeCaseTitle", "");
+        Integer version = call.getInt("contentVersion", 1);
+        ZaviehNotificationWorker.saveSegment(getContext(), segment, title, version == null ? 1 : version);
+        call.resolve();
+    }
+
+    @PluginMethod
+    public void requestNotificationPermission(PluginCall call) {
+        JSObject ret = new JSObject();
+        if (Build.VERSION.SDK_INT >= 33
+                && ContextCompat.checkSelfPermission(getContext(), Manifest.permission.POST_NOTIFICATIONS)
+                != PackageManager.PERMISSION_GRANTED) {
+            try {
+                getActivity().requestPermissions(new String[]{Manifest.permission.POST_NOTIFICATIONS}, 7311);
+            } catch (Exception ignored) {
+            }
+            ret.put("requested", true);
+        } else {
+            ret.put("requested", false);
+        }
+        call.resolve(ret);
+    }
+}

@@ -4,25 +4,28 @@
  * Switching the finished game to an external production cloud server later
  * requires editing ONLY the addresses below — zero UI or gameplay files need changes.
  */
+/** Production Cloudflare Worker (AI proxy + content updates + accounts/cloud save). */
+export const CLOUD_API_BASE_URL = 'https://zaviye-penhan-api.hh09981960321.workers.dev';
+
 export const CLOUD_CONFIG = {
   /**
    * Optional remote AI Cloud Proxy base URL (e.g. 'https://api.yourdomain.com').
    * Leave empty '' to use the built-in server AI endpoints (/api/ai/*) seamlessly.
    */
-  AI_CLOUD_PROXY_URL: '',
+  AI_CLOUD_PROXY_URL: CLOUD_API_BASE_URL,
 
   /**
    * Remote Stage & Season Update manifest URL (e.g. 'https://cdn.yourdomain.com/content-v2.json').
    * Leave empty '' for offline-first mode; the update engine checks silently on launch
    * with a strict timeout and never displays errors when unreachable or unconfigured.
    */
-  REMOTE_CONTENT_UPDATE_URL: '',
+  REMOTE_CONTENT_UPDATE_URL: `${CLOUD_API_BASE_URL}/api/content/manifest`,
 
   /**
    * Optional Cloudflare Workers / D1 Account & Cloud Save base URL (e.g. 'https://sync.yourdomain.com').
    * Leave empty '' for seamless local preview fallback on the device while testing.
    */
-  CLOUD_AUTH_SYNC_URL: '',
+  CLOUD_AUTH_SYNC_URL: CLOUD_API_BASE_URL,
 
   /** Network timeout for silent background content update checks (milliseconds). */
   CONTENT_CHECK_TIMEOUT_MS: 4000,

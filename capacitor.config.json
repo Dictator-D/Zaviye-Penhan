@@ -1,0 +1,16 @@
+{
+  "appId": "ir.zaviyepenhan.game",
+  "appName": "زاویه پنهان",
+  "webDir": "dist",
+  "backgroundColor": "#0B101B",
+  "android": {
+    "allowMixedContent": false,
+    "captureInput": true,
+    "webContentsDebuggingEnabled": false
+  },
+  "plugins": {
+    "SplashScreen": {
+      "launchShowDuration": 0
+    }
+  }
+}

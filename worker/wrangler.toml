@@ -1,0 +1,27 @@
+# Reference config (the live Worker was deployed with the same bindings).
+name = "zaviye-penhan-api"
+main = "src/index.ts"
+compatibility_date = "2026-11-01"
+account_id = "31ec9664163a6365eacd095004efd854"
+
+[[d1_databases]]
+binding = "DB"
+database_name = "zaviye-penhan-db"
+database_id = "a2899fd4-372a-4d59-9c68-4505f2060fdb"
+
+[[kv_namespaces]]
+binding = "CONTENT"
+id = "2a152e9215f8445eb4d45df1834b7a64"
+
+[[ratelimits]]
+name = "AI_LIMITER"
+namespace_id = "7001"
+simple = { limit = 40, period = 60 }
+
+[[ratelimits]]
+name = "AUTH_LIMITER"
+namespace_id = "7002"
+simple = { limit = 20, period = 60 }
+
+# Secrets (set with `wrangler secret put` or the dashboard, never committed):
+#   GEMINI_API_KEY, TOKEN_SECRET, ADMIN_TOKEN

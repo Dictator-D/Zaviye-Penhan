@@ -1,0 +1,102 @@
+apply plugin: 'com.android.application'
+
+// Release signing: android/keystore.properties is written by CI from GitHub Secrets (never committed)
+def keystoreProperties = new Properties()
+def keystorePropertiesFile = rootProject.file('keystore.properties')
+if (keystorePropertiesFile.exists()) {
+    keystoreProperties.load(new FileInputStream(keystorePropertiesFile))
+}
+
+// Store / ad-network keys come from environment (GitHub Secrets) — never hard-coded in source
+def envOr = { String name -> (System.getenv(name) ?: '').trim().replace('"', '') }
+
+android {
+    namespace "ir.zaviyepenhan.game"
+    compileSdk rootProject.ext.compileSdkVersion
+    defaultConfig {
+        applicationId "ir.zaviyepenhan.game"
+        minSdkVersion rootProject.ext.minSdkVersion
+        targetSdkVersion rootProject.ext.targetSdkVersion
+        versionCode 1
+        versionName "1.0.0"
+        // Myket In-App Billing (official SDK ir.myket:billing)
+        manifestPlaceholders = [
+            marketApplicationId   : "ir.mservices.market",
+            marketBindAddress     : "ir.mservices.market.InAppBillingService.BIND",
+            marketPermission      : "ir.mservices.market.BILLING",
+            TapsellMediationAppKey: envOr('TAPSELL_APP_KEY')
+        ]
+        buildConfigField "String", "MYKET_RSA_PUBLIC_KEY", "\"${envOr('MYKET_RSA_PUBLIC_KEY')}\""
+        buildConfigField "String", "TAPSELL_APP_KEY", "\"${envOr('TAPSELL_APP_KEY')}\""
+        buildConfigField "String", "TAPSELL_REWARDED_ZONE_ID", "\"${envOr('TAPSELL_REWARDED_ZONE_ID')}\""
+        buildConfigField "String", "TAPSELL_INTERSTITIAL_ZONE_ID", "\"${envOr('TAPSELL_INTERSTITIAL_ZONE_ID')}\""
+        buildConfigField "String", "CONTENT_VERSION_URL", "\"https://zaviye-penhan-api.hh09981960321.workers.dev/api/content/version\""
+        testInstrumentationRunner "androidx.test.runner.AndroidJUnitRunner"
+        aaptOptions {
+             // Files and dirs to omit from the packaged assets dir, modified to accommodate modern web apps.
+             // Default: https://android.googlesource.com/platform/frameworks/base/+/282e181b58cf72b6ca770dc7ca5f91f135444502/tools/aapt/AaptAssets.cpp#61
+            ignoreAssetsPattern '!.svn:!.git:!.ds_store:!*.scc:.*:!CVS:!thumbs.db:!picasa.ini:!*~'
+        }
+    }
+    buildFeatures {
+        buildConfig true
+    }
+    signingConfigs {
+        release {
+            if (keystorePropertiesFile.exists()) {
+                storeFile file(keystoreProperties['storeFile'])
+                storePassword keystoreProperties['storePassword']
+                keyAlias keystoreProperties['keyAlias']
+                keyPassword keystoreProperties['keyPassword']
+            }
+        }
+    }
+    buildTypes {
+        release {
+            minifyEnabled false
+            proguardFiles getDefaultProguardFile('proguard-android.txt'), 'proguard-rules.pro'
+            if (keystorePropertiesFile.exists()) {
+                signingConfig signingConfigs.release
+            }
+        }
+    }
+    compileOptions {
+        sourceCompatibility JavaVersion.VERSION_17
+        targetCompatibility JavaVersion.VERSION_17
+    }
+}
+
+repositories {
+    flatDir{
+        dirs '../capacitor-cordova-android-plugins/src/main/libs', 'libs'
+    }
+}
+
+dependencies {
+    implementation fileTree(include: ['*.jar'], dir: 'libs')
+    implementation "androidx.appcompat:appcompat:$androidxAppCompatVersion"
+    implementation "androidx.coordinatorlayout:coordinatorlayout:$androidxCoordinatorLayoutVersion"
+    implementation "androidx.core:core-splashscreen:$coreSplashScreenVersion"
+    implementation project(':capacitor-android')
+    implementation "androidx.work:work-runtime:2.9.1"
+    // Myket in-app billing (official)
+    implementation 'ir.myket:billing:2.3'
+    // Tapsell mediation (rewarded + interstitial only, no banners)
+    implementation 'ir.tapsell:tapsell:1.4.0-alpha05'
+    implementation 'ir.tapsell.mediation.adapter:legacy:1.4.0-alpha05'
+    testImplementation "junit:junit:$junitVersion"
+    androidTestImplementation "androidx.test.ext:junit:$androidxJunitVersion"
+    androidTestImplementation "androidx.test.espresso:espresso-core:$androidxEspressoCoreVersion"
+    implementation project(':capacitor-cordova-android-plugins')
+}
+
+apply from: 'capacitor.build.gradle'
+
+try {
+    def servicesJSON = file('google-services.json')
+    if (servicesJSON.text) {
+        apply plugin: 'com.google.gms.google-services'
+    }
+} catch(Exception e) {
+    logger.info("google-services.json not found, google-services plugin not applied. Push Notifications won't work")
+}
