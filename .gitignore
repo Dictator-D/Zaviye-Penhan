@@ -12,3 +12,4 @@ android/keystore.properties
 *.jks
 *.keystore
 android/app/release/
+tsconfig.tsbuildinfo

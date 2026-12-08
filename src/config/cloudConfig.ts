@@ -7,6 +7,15 @@
 /** Production Cloudflare Worker (AI proxy + content updates + accounts/cloud save). */
 export const CLOUD_API_BASE_URL = 'https://zaviye-penhan-api.hh09981960321.workers.dev';
 
+/**
+ * Supabase project (accounts via "Continue with Google" + cloud save + rewards).
+ * The anon key is a public client key; all data is protected by row-level security.
+ */
+export const SUPABASE_CONFIG = {
+  URL: 'https://upfacxrhhpjevcreuwft.supabase.co',
+  ANON_KEY: '***REMOVED***',
+} as const;
+
 export const CLOUD_CONFIG = {
   /**
    * Optional remote AI Cloud Proxy base URL (e.g. 'https://api.yourdomain.com').

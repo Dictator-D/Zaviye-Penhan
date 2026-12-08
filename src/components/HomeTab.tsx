@@ -119,7 +119,7 @@ export const HomeTab: React.FC<HomeTabProps> = ({
           >
             <CloudShieldIcon size={32} active />
             <span className="text-[11.5px] font-extrabold text-[#CCFBF1] leading-[1.6] break-words">
-              حسابت رو با شماره موبایل ثبت کن تا پیشرفتت نپره (+۵۰ سکه هدیه!)
+              با حساب گوگل وارد شو تا پیشرفتت نپره (+۱۰۰ سکه هدیه!)
             </span>
           </button>
           <button

@@ -88,6 +88,25 @@ public class ZaviehNativePlugin extends Plugin {
         call.resolve(ret);
     }
 
+    /** Stable, privacy-safe per-device id (SHA-256 of ANDROID_ID) used only for referral abuse checks. */
+    @PluginMethod
+    public void getDeviceId(PluginCall call) {
+        JSObject ret = new JSObject();
+        try {
+            String raw = android.provider.Settings.Secure.getString(
+                getContext().getContentResolver(), android.provider.Settings.Secure.ANDROID_ID);
+            if (raw == null) raw = "";
+            java.security.MessageDigest md = java.security.MessageDigest.getInstance("SHA-256");
+            byte[] d = md.digest(("zaviye:" + raw).getBytes(java.nio.charset.StandardCharsets.UTF_8));
+            StringBuilder sb = new StringBuilder();
+            for (byte b : d) sb.append(String.format("%02x", b));
+            ret.put("deviceId", raw.isEmpty() ? "" : sb.toString());
+        } catch (Exception e) {
+            ret.put("deviceId", "");
+        }
+        call.resolve(ret);
+    }
+
     // =====================================================================
     // Tapsell ads
     // =====================================================================
