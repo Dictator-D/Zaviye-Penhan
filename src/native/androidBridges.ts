@@ -35,6 +35,7 @@ interface ZaviehNativePlugin {
     contentVersion: number;
   }): Promise<void>;
   requestNotificationPermission(): Promise<{ requested: boolean }>;
+  getDeviceId(): Promise<{ deviceId: string }>;
 }
 
 const ZaviehNative = registerPlugin<ZaviehNativePlugin>('ZaviehNative');
@@ -121,5 +122,16 @@ export async function initAndroidNativeBridges(): Promise<void> {
     }
   } catch {
     // ignore
+  }
+}
+
+/** Returns a hashed per-device id on Android, or '' elsewhere. */
+export async function getNativeDeviceId(): Promise<string> {
+  if (!Capacitor.isNativePlatform()) return '';
+  try {
+    const res = await ZaviehNative.getDeviceId();
+    return res?.deviceId || '';
+  } catch {
+    return '';
   }
 }

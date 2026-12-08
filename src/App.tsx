@@ -1,6 +1,6 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { AnimatePresence, motion } from 'motion/react';
-import type { DetectiveGearItem } from './data/cases';
+import { VALID_GIFT_REFERRAL_CODES, type DetectiveGearItem } from './data/cases';
 import {
   HEART_RECOVERY_COIN_COST,
   MAX_DAILY_VIDEOS,
@@ -50,9 +50,12 @@ import {
   type MyketProductKey,
 } from './services/myketBilling';
 import {
-  ACCOUNT_LINK_BONUS_COINS,
+  claimServerCoinGrants,
+  completeSignIn,
+  handleAuthDeepLink,
   loadAccountSession,
   logoutCloudAccount,
+  redeemReferralOnServer,
   mergeCloudSnapshotIntoPlayerState,
   syncCloudProgress,
   type AccountAuthResult,
@@ -77,6 +80,8 @@ import { ShopTab } from './components/ShopTab';
 import { ActiveCaseScreen, type CaseSolveSummary } from './components/ActiveCaseScreen';
 import { LuckyWheelModal, type WheelSpinMode } from './components/LuckyWheelModal';
 import { AccountModal } from './components/AccountModal';
+import { SaveRewardHintBanner } from './components/SaveRewardHintBanner';
+import { getSupabase } from './services/supabaseClient';
 import {
   CelebrationModal,
   type CelebrationModalConfig,
@@ -204,6 +209,48 @@ export default function App() {
   useEffect(() => {
     savePlayerState(state);
   }, [state]);
+
+  // Supabase sign-in: OAuth deep link (Android) + auth state changes.
+  const signInHandledFor = useRef<string | null>(accountSession?.userId ?? null);
+  const authSuccessRef = useRef<(r: Extract<AccountAuthResult, { ok: true }>) => void>(() => {});
+  useEffect(() => {
+    const sb = getSupabase();
+    if (!sb) return;
+    const { data: sub } = sb.auth.onAuthStateChange((event, session) => {
+      if (!session || (event !== 'SIGNED_IN' && event !== 'INITIAL_SESSION')) return;
+      if (signInHandledFor.current === session.user.id) return;
+      signInHandledFor.current = session.user.id;
+      completeSignIn(session).then((res) => {
+        if (res.ok) {
+          authSuccessRef.current(res);
+        } else {
+          signInHandledFor.current = null;
+          showToastMessage(res.error);
+        }
+      });
+    });
+    let removeUrlListener: (() => void) | null = null;
+    import('@capacitor/core').then(async ({ Capacitor }) => {
+      if (!Capacitor.isNativePlatform()) return;
+      const { App: CapApp } = await import('@capacitor/app');
+      const handle = await CapApp.addListener('appUrlOpen', ({ url }) => {
+        handleAuthDeepLink(url).catch(() => {});
+      });
+      removeUrlListener = () => handle.remove();
+    });
+    return () => {
+      sub.subscription.unsubscribe();
+      removeUrlListener?.();
+    };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
+
+  // Signed-in players collect any referral rewards that became due while away.
+  useEffect(() => {
+    if (!accountSession) return;
+    collectServerRewards('background').catch(() => {});
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [accountSession?.userId]);
 
   // Background debounced cloud sync whenever a player is signed in
   useEffect(() => {
@@ -625,59 +672,71 @@ export default function App() {
 
   /* ==================== GIFT / REFERRAL & REAL COIN GEAR SHOP ==================== */
 
-  const handleRedeemReferralCode = (code: string): { ok: boolean; message: string } => {
-    const res = validateReferralCode(code, state);
-    if (!res.ok) {
-      return { ok: false, message: res.error };
+  const handleRedeemReferralCode = async (
+    code: string
+  ): Promise<{ ok: boolean; message: string }> => {
+    const cleaned = code.trim().toUpperCase();
+    // Static promo gift codes stay local (one use per player state).
+    if (VALID_GIFT_REFERRAL_CODES[cleaned]) {
+      const res = validateReferralCode(cleaned, state);
+      if (!res.ok) return { ok: false, message: res.error };
+      setState((prev) => ({
+        ...prev,
+        coins: prev.coins + res.reward,
+        referrals: {
+          ...prev.referrals,
+          redeemedCodes: [...prev.referrals.redeemedCodes, res.code],
+        },
+      }));
+      setCelebration({
+        mode: 'reward',
+        rewardType: 'coins',
+        amount: res.reward,
+        unitLabel: 'سکه طلایی',
+        sourceLabel: `${res.label} (${res.code}) با موفقیت در حساب تو ثبت شد!`,
+        boxKind: 'gift',
+        flyCoinsOnClaim: true,
+      });
+      return {
+        ok: true,
+        message: `کد ${res.code} با موفقیت ثبت شد و ${toPersianDigits(res.reward)} سکه اضافه گردید!`,
+      };
     }
-    setState((prev) => ({
-      ...prev,
-      coins: prev.coins + res.reward,
-      referrals: {
-        ...prev.referrals,
-        coinsEarned: prev.referrals.coinsEarned + res.reward,
-        redeemedCodes: [...prev.referrals.redeemedCodes, res.code],
-      },
-    }));
-    setCelebration({
-      mode: 'reward',
-      rewardType: 'coins',
-      amount: res.reward,
-      unitLabel: 'سکه طلایی',
-      sourceLabel: `${res.label} (${res.code}) با موفقیت در حساب تو ثبت شد!`,
-      boxKind: 'gift',
-      flyCoinsOnClaim: true,
-    });
+
+    if (!cleaned) return { ok: false, message: 'لطفاً یک کد دعوت معتبر وارد کن.' };
+    if (!accountSession) {
+      return {
+        ok: false,
+        message: 'برای ثبت کد دعوت، اول از تنظیمات با حساب گوگل وارد شو.',
+      };
+    }
+    if (cleaned === accountSession.inviteCode) {
+      return { ok: false, message: 'نمی‌توانی کد دعوت خودت را ثبت کنی.' };
+    }
+
+    // Friend invite codes are validated and rewarded only by the server.
+    const res = await redeemReferralOnServer(cleaned);
+    if (!res.ok) return { ok: false, message: res.error };
+    await collectServerRewards('referral');
     return {
       ok: true,
-      message: `کد ${res.code} با موفقیت ثبت شد و ${toPersianDigits(res.reward)} سکه اضافه گردید!`,
+      message: `کد دعوت ثبت شد و ${toPersianDigits(res.reward)} سکه اضافه گردید!`,
     };
   };
 
   const handleSimulateInviteShare = () => {
-    const shareText = `در بازی کارآگاهی «زاویه پنهان» با کد دعوت ${state.referrals.inviteCode} عضو شو و ۳۰ سکه رایگان بگیر!`;
-    if (navigator.clipboard) {
-      navigator.clipboard.writeText(shareText).catch(() => {});
+    if (!accountSession?.inviteCode) {
+      setAccountModalMode('register');
+      return;
     }
-    setState((prev) => ({
-      ...prev,
-      coins: prev.coins + 30,
-      referrals: {
-        ...prev.referrals,
-        friendsJoined: prev.referrals.friendsJoined + 1,
-        friendsSolved: prev.referrals.friendsSolved + 1,
-        coinsEarned: prev.referrals.coinsEarned + 30,
-      },
-    }));
-    setCelebration({
-      mode: 'reward',
-      rewardType: 'coins',
-      amount: 30,
-      unitLabel: 'سکه طلایی',
-      sourceLabel: 'دعوت‌نامه کارآگاهی کپی و پاداش دعوت دوست واریز شد!',
-      boxKind: 'gift',
-      flyCoinsOnClaim: true,
-    });
+    const shareText = `در بازی کارآگاهی «زاویه پنهان» با کد دعوت ${accountSession.inviteCode} وارد شو و ۸۰ سکه رایگان بگیر!`;
+    const nav = navigator as Navigator & { share?: (d: { text: string }) => Promise<void> };
+    if (nav.share) {
+      nav.share({ text: shareText }).catch(() => {});
+    } else if (navigator.clipboard) {
+      navigator.clipboard.writeText(shareText).catch(() => {});
+      showToastMessage('متن دعوت کپی شد؛ برای دوستت بفرست.');
+    }
   };
 
   const handlePurchaseGear = (itemId: DetectiveGearItem['id']) => {
@@ -779,47 +838,68 @@ export default function App() {
 
   /* ==================== OPTIONAL CLOUD ACCOUNT & SAVE HANDLERS ==================== */
 
-  const handleAccountAuthSuccess = (result: Extract<AccountAuthResult, { ok: true }>) => {
+  /** Claims server-side rewards (account bonus, referral bonuses) exactly once and adds them. */
+  const collectServerRewards = useCallback(
+    async (context: 'login' | 'referral' | 'background') => {
+      const claim = await claimServerCoinGrants();
+      if (!claim) return;
+      setState((prev) => ({
+        ...prev,
+        coins: prev.coins + claim.total,
+        accountLinkBonusClaimed:
+          prev.accountLinkBonusClaimed || claim.reasons.includes('account_link'),
+        referrals: {
+          ...prev.referrals,
+          friendsJoined: claim.friendsJoined,
+          friendsSolved: claim.friendsSolved,
+          coinsEarned: claim.referralCoins,
+        },
+      }));
+      if (claim.total <= 0) return;
+      const isLinkBonus = claim.reasons.includes('account_link');
+      setCelebration({
+        mode: 'reward',
+        rewardType: 'coins',
+        amount: claim.total,
+        unitLabel: 'سکه هدیه',
+        ...(isLinkBonus
+          ? {
+              customBadge: 'ذخیره ابری فعال شد',
+              customTitle: 'حساب کاربریت ثبت شد!',
+              sourceLabel: 'حساب کاربریت ثبت شد! پیشرفتت از الان امنه',
+            }
+          : {
+              sourceLabel:
+                context === 'referral'
+                  ? 'جایزه کد دعوت دوستت واریز شد!'
+                  : 'جایزه دعوت دوستانت واریز شد!',
+            }),
+        boxKind: 'gift',
+        flyCoinsOnClaim: true,
+      });
+    },
+    []
+  );
+
+  const handleAccountAuthSuccess = async (result: Extract<AccountAuthResult, { ok: true }>) => {
     setAccountModalMode(null);
     setAccountSession(result.session);
 
     const baseState = result.restoredSnapshot
       ? mergeCloudSnapshotIntoPlayerState(state, result.restoredSnapshot)
       : state;
+    setState({ ...baseState, cloudPromptDismissed: true });
 
-    const shouldGrantFirstTimeBonus = !baseState.accountLinkBonusClaimed;
-
-    if (shouldGrantFirstTimeBonus) {
-      const nextState: PlayerState = {
-        ...baseState,
-        coins: baseState.coins + ACCOUNT_LINK_BONUS_COINS,
-        accountLinkBonusClaimed: true,
-        cloudPromptDismissed: true,
-      };
-      setState(nextState);
-      syncCloudProgress(result.session, nextState).catch(() => {});
-
-      setCelebration({
-        mode: 'reward',
-        rewardType: 'coins',
-        amount: ACCOUNT_LINK_BONUS_COINS,
-        unitLabel: 'سکه هدیه',
-        customBadge: 'ذخیره ابری فعال شد',
-        customTitle: 'حساب کاربریت ثبت شد!',
-        sourceLabel: 'حساب کاربریت ثبت شد! پیشرفتت از الان امنه',
-        boxKind: 'gift',
-        flyCoinsOnClaim: true,
-      });
-    } else {
-      const nextState: PlayerState = {
-        ...baseState,
-        cloudPromptDismissed: true,
-      };
-      setState(nextState);
-      syncCloudProgress(result.session, nextState).catch(() => {});
+    const hadBonus = baseState.accountLinkBonusClaimed;
+    await collectServerRewards('login');
+    if (hadBonus || result.restoredSnapshot) {
       soundEngine.playCoinClink();
       showToastMessage('ورود موفق! پیشرفت و سکه‌هایت با ذخیره ابری همگام شد.');
     }
+  };
+
+  authSuccessRef.current = (r) => {
+    handleAccountAuthSuccess(r).catch(() => {});
   };
 
   const handleSyncCloudNow = async () => {
@@ -839,7 +919,7 @@ export default function App() {
   };
 
   const handleLogoutAccount = () => {
-    logoutCloudAccount();
+    logoutCloudAccount().catch(() => {});
     setAccountSession(null);
     showToastMessage('از حساب کاربری خارج شدی؛ پیشرفت محلی تو همچنان محفوظ است.');
   };
@@ -1350,6 +1430,7 @@ export default function App() {
                       adLoadingPlacement={adLoadingPlacement}
                       purchasingBundleKey={purchasingBundleKey}
                       onStartRewardVideo={(kind) => handleRequestRewardedAd(kind)}
+                      inviteCode={accountSession?.inviteCode ?? ''}
                       onRedeemReferralCode={handleRedeemReferralCode}
                       onSimulateInviteShare={handleSimulateInviteShare}
                       onOpenLuckyWheel={() => setLuckyWheelOpen(true)}
@@ -1359,6 +1440,11 @@ export default function App() {
                   )}
                 </motion.div>
               </AnimatePresence>
+
+              {/* Bottom hint: save the game from Settings for +100 coins */}
+              {activeTab === 'home' && !accountSession && !state.accountLinkBonusClaimed && (
+                <SaveRewardHintBanner onOpenSettings={() => setProfileModalOpen(true)} />
+              )}
 
               {/* SIGNATURE FLOATING ASYMMETRIC GAME DOCK */}
               <BottomNav activeTab={activeTab} onSelectTab={handleSelectTab} />
@@ -1456,7 +1542,6 @@ export default function App() {
           <AccountModal
             state={state}
             initialMode={accountModalMode}
-            onAuthSuccess={handleAccountAuthSuccess}
             onClose={() => setAccountModalMode(null)}
           />
         )}

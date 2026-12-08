@@ -1,61 +1,32 @@
 import React, { useState } from 'react';
 import { motion } from 'motion/react';
-import {
-  ACCOUNT_LINK_BONUS_COINS,
-  loginCloudAccount,
-  registerCloudAccount,
-  type AccountAuthResult,
-} from '../services/cloudAccount';
+import { ACCOUNT_LINK_BONUS_COINS, startGoogleSignIn } from '../services/cloudAccount';
 import { toPersianDigits } from '../logic/gameRules';
 import type { PlayerState } from '../types/game';
-import {
-  CloseIcon,
-  CloudShieldIcon,
-  EyeToggleIcon,
-  GoldMedallionCoinIcon,
-} from './icons/DetectiveIcons';
+import { CloseIcon, CloudShieldIcon, GoldMedallionCoinIcon } from './icons/DetectiveIcons';
 import { soundEngine } from '../audio/soundEngine';
 
 interface AccountModalProps {
   state: PlayerState;
   initialMode?: 'register' | 'login';
-  onAuthSuccess: (result: Extract<AccountAuthResult, { ok: true }>) => void;
   onClose: () => void;
 }
 
-export const AccountModal: React.FC<AccountModalProps> = ({
-  state,
-  initialMode = 'register',
-  onAuthSuccess,
-  onClose,
-}) => {
-  const [mode, setMode] = useState<'register' | 'login'>(initialMode);
-  const [phone, setPhone] = useState('');
-  const [password, setPassword] = useState('');
-  const [showPassword, setShowPassword] = useState(false);
+export const AccountModal: React.FC<AccountModalProps> = ({ state, onClose }) => {
   const [submitting, setSubmitting] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
-  const handleSubmit = async (e: React.FormEvent) => {
-    e.preventDefault();
+  const handleGoogle = async () => {
     if (submitting) return;
     soundEngine.playClick();
     setError(null);
     setSubmitting(true);
-
-    const res =
-      mode === 'register'
-        ? await registerCloudAccount(phone, password, state)
-        : await loginCloudAccount(phone, password, state);
-
+    const res = await startGoogleSignIn();
     setSubmitting(false);
     if (!res.ok) {
       soundEngine.playWrongBuzz();
       setError(res.error);
-      return;
     }
-
-    onAuthSuccess(res);
   };
 
   return (
@@ -97,57 +68,12 @@ export const AccountModal: React.FC<AccountModalProps> = ({
           </button>
         </div>
 
-        {/* Two Smooth Segmented Tabs: ساخت حساب جدید | ورود به حساب */}
-        <div
-          className="relative min-h-[46px] rounded-[16px] bg-[#0B101B] border border-[#263450] p-1 grid grid-cols-2 gap-1"
-          role="tablist"
-          aria-label="انتخاب نوع ورود"
-        >
-          {(
-            [
-              { id: 'register', label: 'ساخت حساب جدید' },
-              { id: 'login', label: 'ورود به حساب' },
-            ] as const
-          ).map((tab) => {
-            const active = mode === tab.id;
-            return (
-              <button
-                key={tab.id}
-                type="button"
-                role="tab"
-                aria-selected={active}
-                onClick={() => {
-                  soundEngine.playClick();
-                  setMode(tab.id);
-                  setError(null);
-                }}
-                className="relative min-h-[38px] rounded-[12px] px-2.5 py-1 text-xs font-black cursor-pointer transition-colors"
-              >
-                {active && (
-                  <motion.div
-                    layoutId="accountAuthTabPill"
-                    transition={{ type: 'spring', stiffness: 420, damping: 30 }}
-                    className="absolute inset-0 rounded-[12px] bg-[#14B8A6] shadow-[0_2px_0_#0F766E]"
-                  />
-                )}
-                <span
-                  className={`relative z-10 ${
-                    active ? 'text-[#0B101B]' : 'text-[#94A3B8]'
-                  }`}
-                >
-                  {tab.label}
-                </span>
-              </button>
-            );
-          })}
-        </div>
-
         {/* First-Time Link Bonus Strip */}
         {!state.accountLinkBonusClaimed && (
           <div className="rounded-[16px] bg-[#241E14] border border-[#F59E0B]/45 px-3.5 py-2.5 flex items-center gap-2.5">
             <GoldMedallionCoinIcon size={24} animated={false} />
             <p className="text-[11px] font-extrabold text-[#FDE68A] leading-[1.6] break-words">
-              با اولین ثبت شماره موبایل،{' '}
+              با اولین ورود با حساب گوگل،{' '}
               <span className="text-[#FBBF24] font-black">
                 +{toPersianDigits(ACCOUNT_LINK_BONUS_COINS)} سکه هدیه
               </span>{' '}
@@ -156,89 +82,24 @@ export const AccountModal: React.FC<AccountModalProps> = ({
           </div>
         )}
 
-        {/* Form: Iranian Mobile Number + Password with Show/Hide Eye Toggle */}
-        <form onSubmit={handleSubmit} className="space-y-3.5" noValidate>
-          <div className="space-y-1.5">
-            <label
-              htmlFor="account-phone-input"
-              className="block text-xs font-extrabold text-[#F8FAFC]"
-            >
-              شماره موبایل
-            </label>
-            <input
-              id="account-phone-input"
-              type="tel"
-              inputMode="numeric"
-              autoComplete="tel"
-              dir="ltr"
-              maxLength={14}
-              value={phone}
-              onChange={(e) => {
-                setPhone(e.target.value);
-                if (error) setError(null);
-              }}
-              placeholder="09123456789"
-              className="w-full h-[48px] rounded-[16px] bg-[#1D273D] border border-[#2C3E5E] focus:border-[#14B8A6] focus:outline-none px-4 text-left text-sm font-black tracking-wider text-[#F8FAFC] placeholder:text-[#64748B] tabular-nums"
-            />
-          </div>
-
-          <div className="space-y-1.5">
-            <label
-              htmlFor="account-password-input"
-              className="block text-xs font-extrabold text-[#F8FAFC]"
-            >
-              رمز عبور (حداقل ۶ کاراکتر)
-            </label>
-            <div className="relative">
-              <input
-                id="account-password-input"
-                type={showPassword ? 'text' : 'password'}
-                autoComplete={mode === 'register' ? 'new-password' : 'current-password'}
-                dir="ltr"
-                value={password}
-                onChange={(e) => {
-                  setPassword(e.target.value);
-                  if (error) setError(null);
-                }}
-                placeholder="••••••••"
-                className="w-full h-[48px] rounded-[16px] bg-[#1D273D] border border-[#2C3E5E] focus:border-[#14B8A6] focus:outline-none pl-4 pr-12 text-left text-sm font-bold text-[#F8FAFC] placeholder:text-[#64748B]"
-              />
-              <button
-                type="button"
-                onClick={() => {
-                  soundEngine.playClick();
-                  setShowPassword((v) => !v);
-                }}
-                aria-label={showPassword ? 'مخفی کردن رمز عبور' : 'نمایش رمز عبور'}
-                className="absolute right-2.5 top-1/2 -translate-y-1/2 w-9 h-9 rounded-xl bg-[#151D2E] hover:bg-[#263450] flex items-center justify-center text-[#94A3B8] hover:text-[#F8FAFC] cursor-pointer"
-              >
-                <EyeToggleIcon size={18} visible={showPassword} />
-              </button>
-            </div>
-          </div>
-
-          {error && (
-            <div
-              role="alert"
-              data-testid="account-auth-error"
-              className="rounded-[14px] bg-[#28151D] border border-[#F43F5E]/70 px-3.5 py-2.5 text-[11.5px] font-bold text-[#FDA4AF] leading-[1.7] break-words"
-            >
-              {error}
-            </div>
-          )}
-
-          <button
-            type="submit"
-            disabled={submitting}
-            className="btn-3d btn-3d-amber sheen-sweep w-full h-[52px] rounded-[18px] text-sm font-black flex items-center justify-center gap-2 cursor-pointer disabled:opacity-60"
+        {error && (
+          <div
+            role="alert"
+            data-testid="account-auth-error"
+            className="rounded-[14px] bg-[#28151D] border border-[#F43F5E]/70 px-3.5 py-2.5 text-[11.5px] font-bold text-[#FDA4AF] leading-[1.7] break-words"
           >
-            {submitting
-              ? 'در حال ارتباط با ذخیره ابری...'
-              : mode === 'register'
-              ? 'ثبت حساب و فعال‌سازی ذخیره ابری'
-              : 'ورود و بازیابی پیشرفت'}
-          </button>
-        </form>
+            {error}
+          </div>
+        )}
+
+        <button
+          type="button"
+          disabled={submitting}
+          onClick={handleGoogle}
+          className="btn-3d btn-3d-amber sheen-sweep w-full h-[52px] rounded-[18px] text-sm font-black flex items-center justify-center gap-2 cursor-pointer disabled:opacity-60"
+        >
+          {submitting ? 'در حال باز کردن ورود گوگل...' : 'ادامه با حساب گوگل'}
+        </button>
       </motion.div>
     </div>
   );

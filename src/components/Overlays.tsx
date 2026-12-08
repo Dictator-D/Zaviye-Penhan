@@ -35,7 +35,7 @@ import { soundEngine } from '../audio/soundEngine';
 import { testAiConnection } from '../services/aiClient';
 import {
   ACCOUNT_LINK_BONUS_COINS,
-  maskIranianMobile,
+  maskEmail,
   type CloudAccountSession,
 } from '../services/cloudAccount';
 
@@ -374,18 +374,18 @@ export const ProfileSettingsModal: React.FC<ProfileSettingsModalProps> = ({
                   </div>
                   {accountSession ? (
                     <div className="mt-1 flex items-center gap-2 text-xs font-extrabold text-[#2DD4BF]">
-                      <span className="text-[11px] font-bold text-[#94A3B8]">شماره ثبت‌شده:</span>
+                      <span className="text-[11px] font-bold text-[#94A3B8]">حساب گوگل:</span>
                       <span
                         dir="ltr"
                         data-testid="masked-account-phone"
                         className="font-mono tracking-wider tabular-nums"
                       >
-                        {maskIranianMobile(accountSession.phone)}
+                        {maskEmail(accountSession.email)}
                       </span>
                     </div>
                   ) : (
                     <p className="text-[11px] font-bold text-[#94A3B8] leading-[1.65] mt-0.5 break-words">
-                      شماره موبایلت رو ثبت کن تا سکه‌ها و پرونده‌هات همیشه امن بمونه.
+                      با حساب گوگل وارد شو تا سکه‌ها و پرونده‌هات همیشه امن بمونه.
                     </p>
                   )}
                 </div>
@@ -423,7 +423,7 @@ export const ProfileSettingsModal: React.FC<ProfileSettingsModalProps> = ({
                   <div className="rounded-[13px] bg-[#241E14] border border-[#F59E0B]/40 px-3 py-2 flex items-center gap-2">
                     <GoldMedallionCoinIcon size={18} animated={false} />
                     <span className="text-[11px] font-extrabold text-[#FBBF24]">
-                      +{toPersianDigits(ACCOUNT_LINK_BONUS_COINS)} سکه هدیه برای اولین ثبت شماره موبایل
+                      +{toPersianDigits(ACCOUNT_LINK_BONUS_COINS)} سکه هدیه برای ذخیره بازی با حساب گوگل
                     </span>
                   </div>
                 )}
@@ -436,7 +436,7 @@ export const ProfileSettingsModal: React.FC<ProfileSettingsModalProps> = ({
                   }}
                   className="btn-3d btn-3d-mint w-full h-[44px] px-4 rounded-[14px] text-xs font-black flex items-center justify-center gap-2 cursor-pointer"
                 >
-                  <span>ثبت‌نام یا ورود با شماره موبایل</span>
+                  <span>ورود با حساب گوگل</span>
                 </button>
               </div>
             )}
@@ -565,144 +565,6 @@ export const ProfileSettingsModal: React.FC<ProfileSettingsModalProps> = ({
             )}
           </div>
 
-          {/* COLLAPSIBLE CREATOR PREVIEW & TEST PANEL ACCORDION */}
-          <div className="pt-2 border-t border-[#263450] space-y-2.5">
-            <button
-              type="button"
-              aria-expanded={creatorPanelOpen}
-              onClick={() => {
-                soundEngine.playClick();
-                setCreatorPanelOpen((o) => !o);
-              }}
-              className="w-full min-h-[46px] rounded-[16px] bg-[#1D273D] border border-[#2C3E5E] px-3.5 py-2.5 flex items-center justify-between gap-2 cursor-pointer"
-            >
-              <span className="text-xs font-black text-[#FBBF24] text-right leading-snug">
-                پنل تست آپدیت و دسته‌بندی (ویژه سازنده)
-              </span>
-              <motion.span
-                animate={{ rotate: creatorPanelOpen ? 180 : 0 }}
-                transition={{ duration: 0.2 }}
-                className="text-[#94A3B8] shrink-0 flex"
-              >
-                <ChevronDownIcon size={16} />
-              </motion.span>
-            </button>
-
-            <AnimatePresence initial={false}>
-              {creatorPanelOpen && (
-                <motion.div
-                  initial={{ opacity: 0, height: 0 }}
-                  animate={{ opacity: 1, height: 'auto' }}
-                  exit={{ opacity: 0, height: 0 }}
-                  transition={{ duration: 0.22 }}
-                  className="overflow-hidden"
-                >
-                  <div className="rounded-[18px] bg-[#111827] border border-[#263450] p-3.5 space-y-3">
-                    {/* Live Segment, Content Version & Ad Status Badges */}
-                    <div className="flex flex-wrap items-center gap-2">
-                      <span className="px-3 py-1.5 rounded-full bg-[#11262A] border border-[#14B8A6]/45 text-[11px] font-black text-[#2DD4BF] leading-none">
-                        دسته فعلی: {segmentSnapshot.labelFa}
-                      </span>
-                      <span className="px-3 py-1.5 rounded-full bg-[#241E14] border border-[#F59E0B]/45 text-[11px] font-black text-[#FBBF24] tabular-nums leading-none">
-                        نسخه محتوا: {toPersianDigits(contentVersion)}
-                      </span>
-                    </div>
-
-                    <div className="rounded-[12px] bg-[#151D2E] border border-[#263450] px-3 py-2 space-y-1 text-[11px] font-bold text-[#94A3B8] leading-snug">
-                      <div>{adStatusLabel}</div>
-                      <div className="text-[#2DD4BF]/90">{myketBillingStatusLabel}</div>
-                    </div>
-
-                    {/* 3 Clean Preview & Simulation Buttons */}
-                    <div className="space-y-2">
-                      <button
-                        type="button"
-                        onClick={() => {
-                          soundEngine.playClick();
-                          onClose();
-                          onPreviewModalA();
-                        }}
-                        className="btn-3d btn-3d-amber w-full min-h-[42px] px-3.5 py-2 rounded-[13px] text-xs font-black cursor-pointer"
-                      >
-                        تست باکس تموم‌کرده‌ها
-                      </button>
-
-                      <button
-                        type="button"
-                        onClick={() => {
-                          soundEngine.playClick();
-                          onClose();
-                          onPreviewModalB();
-                        }}
-                        className="btn-3d btn-3d-mint w-full min-h-[42px] px-3.5 py-2 rounded-[13px] text-xs font-black cursor-pointer"
-                      >
-                        تست باکس وسط‌راهی‌ها
-                      </button>
-
-                      <button
-                        type="button"
-                        onClick={() => {
-                          soundEngine.playClick();
-                          onToggleSeasonTwoSimulation();
-                        }}
-                        className="btn-3d btn-3d-navy w-full min-h-[42px] px-3.5 py-2 rounded-[13px] text-xs font-black cursor-pointer"
-                      >
-                        {seasonTwoUnlocked
-                          ? 'بازگردانی فصل ۲ به حالت قفل'
-                          : 'شبیه‌سازی باز شدن فصل ۲'}
-                      </button>
-                    </div>
-
-                    {/* Simulate Successful Myket Payment Toggle */}
-                    <button
-                      type="button"
-                      onClick={() => {
-                        soundEngine.playClick();
-                        onToggleSimulateMyketPurchase();
-                      }}
-                      className="w-full min-h-[42px] rounded-[13px] bg-[#151D2E] border border-[#263450] px-3.5 py-2 flex items-center justify-between gap-2 cursor-pointer"
-                    >
-                      <span className="text-[11px] font-bold text-[#F8FAFC] text-right leading-snug">
-                        شبیه‌سازی پرداخت موفق مایکت
-                      </span>
-                      <span
-                        className={`px-3 py-1 rounded-full text-[10px] font-black shrink-0 leading-none ${
-                          simulateMyketPurchase
-                            ? 'bg-[#14B8A6] text-[#0B101B]'
-                            : 'bg-[#1D273D] text-[#94A3B8]'
-                        }`}
-                      >
-                        {simulateMyketPurchase ? 'فعال' : 'غیرفعال'}
-                      </span>
-                    </button>
-
-                    {/* Simulate Ad-Load Failure Toggle */}
-                    <button
-                      type="button"
-                      onClick={() => {
-                        soundEngine.playClick();
-                        onToggleSimulateAdFailure();
-                      }}
-                      className="w-full min-h-[42px] rounded-[13px] bg-[#151D2E] border border-[#263450] px-3.5 py-2 flex items-center justify-between gap-2 cursor-pointer"
-                    >
-                      <span className="text-[11px] font-bold text-[#F8FAFC] text-right leading-snug">
-                        شبیه‌سازی خطای بارگذاری تبلیغ
-                      </span>
-                      <span
-                        className={`px-3 py-1 rounded-full text-[10px] font-black shrink-0 leading-none ${
-                          simulateAdFailure
-                            ? 'bg-[#F43F5E] text-[#F8FAFC]'
-                            : 'bg-[#1D273D] text-[#94A3B8]'
-                        }`}
-                      >
-                        {simulateAdFailure ? 'فعال' : 'غیرفعال'}
-                      </span>
-                    </button>
-                  </div>
-                </motion.div>
-              )}
-            </AnimatePresence>
-          </div>
 
           {/* Reset Progress */}
           <div className="pt-2 border-t border-[#263450]">

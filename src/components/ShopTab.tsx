@@ -40,7 +40,8 @@ interface ShopTabProps {
   adLoadingPlacement: AdPlacementKey | null;
   purchasingBundleKey: MyketProductKey | null;
   onStartRewardVideo: (kind: 'double_chest' | 'daily_ad') => void;
-  onRedeemReferralCode: (code: string) => { ok: boolean; message: string };
+  inviteCode: string;
+  onRedeemReferralCode: (code: string) => Promise<{ ok: boolean; message: string }>;
   onSimulateInviteShare: () => void;
   onOpenLuckyWheel: () => void;
   onPurchaseGear: (itemId: DetectiveGearItem['id']) => void;
@@ -52,6 +53,7 @@ export const ShopTab: React.FC<ShopTabProps> = ({
   adLoadingPlacement,
   purchasingBundleKey,
   onStartRewardVideo,
+  inviteCode,
   onRedeemReferralCode,
   onSimulateInviteShare,
   onOpenLuckyWheel,
@@ -61,6 +63,7 @@ export const ShopTab: React.FC<ShopTabProps> = ({
   const [codeInput, setCodeInput] = useState('');
   const [feedback, setFeedback] = useState<{ ok: boolean; text: string } | null>(null);
   const [copied, setCopied] = useState(false);
+  const [redeeming, setRedeeming] = useState(false);
   const [nowMs, setNowMs] = useState(() => Date.now());
 
   useEffect(() => {
@@ -78,15 +81,19 @@ export const ShopTab: React.FC<ShopTabProps> = ({
   const handleCopyCode = () => {
     soundEngine.playClick();
     if (navigator.clipboard) {
-      navigator.clipboard.writeText(state.referrals.inviteCode).catch(() => {});
+      if (!inviteCode) return;
+      navigator.clipboard.writeText(inviteCode).catch(() => {});
     }
     setCopied(true);
     window.setTimeout(() => setCopied(false), 1800);
   };
 
-  const handleRedeem = (e: React.FormEvent) => {
+  const handleRedeem = async (e: React.FormEvent) => {
     e.preventDefault();
-    const res = onRedeemReferralCode(codeInput);
+    if (redeeming) return;
+    setRedeeming(true);
+    const res = await onRedeemReferralCode(codeInput);
+    setRedeeming(false);
     if (res.ok) {
       setCodeInput('');
     } else {
@@ -424,7 +431,7 @@ export const ShopTab: React.FC<ShopTabProps> = ({
           <div className="min-w-0">
             <h2 className="text-sm font-black text-[#F8FAFC]">دعوت از دوستان</h2>
             <p className="text-[11px] leading-5 text-[#94A3B8] mt-0.5">
-              کد دعوتت را بفرست؛ با عضویت هر دوست، هر دو ۳۰ سکه جایزه می‌گیرید!
+              کد دعوتت را بفرست؛ دوستت با ثبت کدت ۸۰ سکه می‌گیرد و وقتی اولین پرونده‌اش را حل کرد، تو هم ۸۰ سکه می‌گیری!
             </p>
           </div>
         </div>
@@ -434,7 +441,7 @@ export const ShopTab: React.FC<ShopTabProps> = ({
           <div className="flex-1 h-[44px] rounded-[14px] bg-[#1D273D] border border-[#263450] px-3 flex items-center justify-between">
             <span className="text-[10px] font-bold text-[#94A3B8]">کد تو:</span>
             <span className="font-mono text-sm font-black tracking-widest text-[#FBBF24]" dir="ltr">
-              {state.referrals.inviteCode}
+              {inviteCode || '------'}
             </span>
             <button
               type="button"
@@ -483,7 +490,7 @@ export const ShopTab: React.FC<ShopTabProps> = ({
         {/* Gift / Referral Code Input */}
         <form onSubmit={handleRedeem} className="pt-2.5 border-t border-[#263450] space-y-2">
           <label htmlFor="gift-code-input" className="block text-[11px] font-extrabold text-[#F8FAFC]">
-            کد هدیه یا دعوت داری؟ (+۳۰ سکه)
+            کد هدیه یا دعوت داری؟ (+۸۰ سکه)
           </label>
           <div className="flex items-center gap-2">
             <input
@@ -491,7 +498,7 @@ export const ShopTab: React.FC<ShopTabProps> = ({
               type="text"
               value={codeInput}
               onChange={(e) => setCodeInput(e.target.value)}
-              placeholder="مثلاً DARK2026 یا CARAGAH"
+              placeholder="مثلاً K7M2QX"
               className="flex-1 h-[44px] rounded-[14px] bg-[#1D273D] border border-[#263450] focus:border-[#14B8A6] focus:outline-none px-3.5 text-xs text-[#F8FAFC] placeholder:text-[#94A3B8]/70"
             />
             <button

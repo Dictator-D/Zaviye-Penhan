@@ -1,25 +1,28 @@
 /**
- * Optional Mobile Number + Password Account & Cloud Save Service (Cloudflare-Ready)
+ * Account & Cloud Save Service — Supabase Auth (Continue with Google) + Postgres.
  *
- * Routes registration, login, and full progress cloud sync through
- * CLOUD_CONFIG.CLOUD_AUTH_SYNC_URL so connecting a Cloudflare Workers/D1
- * backend takes updating a single URL. While the server URL is empty in
- * preview, securely simulates device-local cloud accounts so the entire
- * registration, login, sync, and +50 coin bonus flow works end-to-end.
+ * Progress (coins, level, stars, cases) is stored per Google account in the
+ * `game_saves` table (row-level security: a player can only read/write their own row).
+ * Rewards (100-coin account bonus, 80-coin referrals) are created ONLY on the
+ * server by SQL functions and claimed once, so they cannot be duplicated.
  */
 
-import { buildCloudAccountEndpoint } from '../config/cloudConfig';
+import type { Session } from '@supabase/supabase-js';
+import { getSupabase, isSupabaseConfigured } from './supabaseClient';
+import { getNativeDeviceId } from '../native/androidBridges';
 import { getDetectiveRank, toPersianDigits } from '../logic/gameRules';
 import type { CaseProgress, DailyChestState, PlayerState } from '../types/game';
 
-export const ACCOUNT_LINK_BONUS_COINS = 50;
+export const ACCOUNT_LINK_BONUS_COINS = 100;
+export const REFERRAL_BONUS_COINS = 80;
 export const ACCOUNT_SESSION_STORAGE_KEY = 'zavieh_penhan_account_session_v1';
-const LOCAL_CLOUD_VAULT_KEY = 'zavieh_penhan_cloud_accounts_v1';
 
 export interface CloudAccountSession {
-  phone: string;
-  token: string;
-  mode: 'cloud' | 'preview';
+  userId: string;
+  email: string;
+  displayName: string;
+  inviteCode: string;
+  mode: 'cloud';
   lastSyncedAt: number;
 }
 
@@ -39,13 +42,6 @@ export interface CloudSaveSnapshot {
   updatedAt: number;
 }
 
-interface LocalVaultRecord {
-  phone: string;
-  passwordHash: string;
-  createdAt: number;
-  snapshot: CloudSaveSnapshot;
-}
-
 export type AccountAuthResult =
   | {
       ok: true;
@@ -62,7 +58,7 @@ export type CloudSyncResult =
   | {
       ok: true;
       syncedAt: number;
-      mode: 'cloud' | 'preview';
+      mode: 'cloud';
     }
   | {
       ok: false;
@@ -205,48 +201,12 @@ export function mergeCloudSnapshotIntoPlayerState(
   };
 }
 
-/**
- * Lightweight salted hash for device-local preview accounts so passwords are never stored raw.
- */
-async function hashPasswordForPreview(phone: string, password: string): Promise<string> {
-  const salted = `zavieh_v1:${phone}:${password}`;
-  if (typeof crypto !== 'undefined' && crypto.subtle && typeof TextEncoder !== 'undefined') {
-    const data = new TextEncoder().encode(salted);
-    const digest = await crypto.subtle.digest('SHA-256', data);
-    return Array.from(new Uint8Array(digest))
-      .map((b) => b.toString(16).padStart(2, '0'))
-      .join('');
-  }
-  // Deterministic fallback hash for non-WebCrypto runtimes
-  let h1 = 0xdeadbeef;
-  let h2 = 0x41c6ce57;
-  for (let i = 0; i < salted.length; i++) {
-    const ch = salted.charCodeAt(i);
-    h1 = Math.imul(h1 ^ ch, 2654435761);
-    h2 = Math.imul(h2 ^ ch, 1597334677);
-  }
-  return `${(h1 >>> 0).toString(16)}_${(h2 >>> 0).toString(16)}`;
-}
 
-function readLocalVault(): Record<string, LocalVaultRecord> {
-  if (typeof window === 'undefined') return {};
-  try {
-    const raw = window.localStorage.getItem(LOCAL_CLOUD_VAULT_KEY);
-    if (!raw) return {};
-    const parsed = JSON.parse(raw) as Record<string, LocalVaultRecord>;
-    return parsed && typeof parsed === 'object' ? parsed : {};
-  } catch {
-    return {};
-  }
-}
-
-function writeLocalVault(vault: Record<string, LocalVaultRecord>): void {
-  if (typeof window === 'undefined') return;
-  try {
-    window.localStorage.setItem(LOCAL_CLOUD_VAULT_KEY, JSON.stringify(vault));
-  } catch {
-    // Ignore storage quota errors cleanly
-  }
+export function maskEmail(email: string): string {
+  const [user, domain] = (email || '').split('@');
+  if (!domain) return email || '';
+  const visible = user.length <= 2 ? user.slice(0, 1) : user.slice(0, 2);
+  return `${visible}***@${domain}`;
 }
 
 export function loadAccountSession(): CloudAccountSession | null {
@@ -255,11 +215,13 @@ export function loadAccountSession(): CloudAccountSession | null {
     const raw = window.localStorage.getItem(ACCOUNT_SESSION_STORAGE_KEY);
     if (!raw) return null;
     const parsed = JSON.parse(raw) as Partial<CloudAccountSession>;
-    if (!parsed.phone || !parsed.token) return null;
+    if (!parsed.userId) return null; // old phone/password sessions are dropped
     return {
-      phone: parsed.phone,
-      token: parsed.token,
-      mode: parsed.mode === 'cloud' ? 'cloud' : 'preview',
+      userId: parsed.userId,
+      email: parsed.email || '',
+      displayName: parsed.displayName || '',
+      inviteCode: parsed.inviteCode || '',
+      mode: 'cloud',
       lastSyncedAt: typeof parsed.lastSyncedAt === 'number' ? parsed.lastSyncedAt : Date.now(),
     };
   } catch {
@@ -280,235 +242,190 @@ export function saveAccountSession(session: CloudAccountSession | null): void {
   }
 }
 
-export async function registerCloudAccount(
-  rawPhone: string,
-  password: string,
-  currentState: PlayerState
-): Promise<AccountAuthResult> {
-  const phoneCheck = validateIranianMobile(rawPhone);
-  if (!phoneCheck.ok) return { ok: false, error: phoneCheck.error };
-
-  const passCheck = validateAccountPassword(password);
-  if (!passCheck.ok) return { ok: false, error: passCheck.error };
-
-  const snapshot = buildCloudSaveSnapshot(currentState);
-  const remoteUrl = buildCloudAccountEndpoint('/api/auth/register');
-
-  if (remoteUrl) {
-    try {
-      const response = await fetch(remoteUrl, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          phone: phoneCheck.phone,
-          password,
-          saveData: snapshot,
-        }),
-      });
-      const data = (await response.json().catch(() => ({}))) as {
-        token?: string;
-        error?: string;
-        saveData?: CloudSaveSnapshot;
-      };
-      if (!response.ok || !data.token) {
-        return {
-          ok: false,
-          error: data.error || 'خطا در ثبت حساب کاربری روی سرور ابری؛ چند لحظه بعد دوباره امتحان کن.',
-        };
-      }
-      const session: CloudAccountSession = {
-        phone: phoneCheck.phone,
-        token: data.token,
-        mode: 'cloud',
-        lastSyncedAt: Date.now(),
-      };
-      saveAccountSession(session);
-      return {
-        ok: true,
-        session,
-        restoredSnapshot: data.saveData,
-        isNewAccount: true,
-      };
-    } catch {
-      return {
-        ok: false,
-        error: 'اتصال به سرور ذخیره ابری برقرار نشد؛ وضعیت اینترنت را بررسی کن.',
-      };
+const WEB_DEVICE_KEY = 'zavieh_penhan_device_id_v1';
+async function getDeviceId(): Promise<string> {
+  const native = await getNativeDeviceId();
+  if (native) return native;
+  try {
+    let id = window.localStorage.getItem(WEB_DEVICE_KEY);
+    if (!id) {
+      id = `web_${crypto.randomUUID()}`;
+      window.localStorage.setItem(WEB_DEVICE_KEY, id);
     }
+    return id;
+  } catch {
+    return '';
   }
-
-  // Seamless preview fallback while CLOUD_AUTH_SYNC_URL is empty
-  const vault = readLocalVault();
-  if (vault[phoneCheck.phone]) {
-    return {
-      ok: false,
-      error: 'این شماره موبایل قبلاً ثبت شده است؛ از تب «ورود به حساب» وارد شو.',
-    };
-  }
-
-  const passwordHash = await hashPasswordForPreview(phoneCheck.phone, password);
-  const now = Date.now();
-  vault[phoneCheck.phone] = {
-    phone: phoneCheck.phone,
-    passwordHash,
-    createdAt: now,
-    snapshot,
-  };
-  writeLocalVault(vault);
-
-  const session: CloudAccountSession = {
-    phone: phoneCheck.phone,
-    token: `preview_${phoneCheck.phone}_${now}`,
-    mode: 'preview',
-    lastSyncedAt: now,
-  };
-  saveAccountSession(session);
-  return { ok: true, session, isNewAccount: true };
 }
 
-export async function loginCloudAccount(
-  rawPhone: string,
-  password: string,
-  currentState: PlayerState
-): Promise<AccountAuthResult> {
-  const phoneCheck = validateIranianMobile(rawPhone);
-  if (!phoneCheck.ok) return { ok: false, error: phoneCheck.error };
+const NOT_CONFIGURED_FA = 'ورود با گوگل هنوز روی سرور فعال نشده است.';
+const NETWORK_FA = 'اتصال به سرور ذخیره ابری برقرار نشد؛ وضعیت اینترنت را بررسی کن.';
 
-  const passCheck = validateAccountPassword(password);
-  if (!passCheck.ok) return { ok: false, error: passCheck.error };
-
-  const remoteUrl = buildCloudAccountEndpoint('/api/auth/login');
-  if (remoteUrl) {
-    try {
-      const response = await fetch(remoteUrl, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          phone: phoneCheck.phone,
-          password,
-        }),
-      });
-      const data = (await response.json().catch(() => ({}))) as {
-        token?: string;
-        error?: string;
-        saveData?: CloudSaveSnapshot;
-      };
-      if (!response.ok || !data.token) {
-        return {
-          ok: false,
-          error: data.error || 'شماره موبایل یا رمز عبور اشتباه است.',
-        };
-      }
-      const session: CloudAccountSession = {
-        phone: phoneCheck.phone,
-        token: data.token,
-        mode: 'cloud',
-        lastSyncedAt: Date.now(),
-      };
-      saveAccountSession(session);
-      return {
-        ok: true,
-        session,
-        restoredSnapshot: data.saveData,
-        isNewAccount: false,
-      };
-    } catch {
-      return {
-        ok: false,
-        error: 'اتصال به سرور ذخیره ابری برقرار نشد؛ وضعیت اینترنت را بررسی کن.',
-      };
+/** Starts "Continue with Google". On Android this opens the system browser and
+ * returns to the app through the ir.zaviyepenhan.game://auth-callback deep link. */
+export async function startGoogleSignIn(): Promise<{ ok: true } | { ok: false; error: string }> {
+  const sb = getSupabase();
+  if (!sb) return { ok: false, error: NOT_CONFIGURED_FA };
+  try {
+    const { Capacitor } = await import('@capacitor/core');
+    const native = Capacitor.isNativePlatform();
+    const redirectTo = native ? NATIVE_AUTH_REDIRECT : window.location.origin + window.location.pathname;
+    const { data, error } = await sb.auth.signInWithOAuth({
+      provider: 'google',
+      options: { redirectTo, skipBrowserRedirect: native, queryParams: { prompt: 'select_account' } },
+    });
+    if (error) return { ok: false, error: NETWORK_FA };
+    if (native && data?.url) {
+      const { Browser } = await import('@capacitor/browser');
+      await Browser.open({ url: data.url, presentationStyle: 'popover' });
     }
+    return { ok: true };
+  } catch {
+    return { ok: false, error: NETWORK_FA };
   }
+}
 
-  // Seamless preview fallback
-  const vault = readLocalVault();
-  const existing = vault[phoneCheck.phone];
-  if (!existing) {
-    return {
-      ok: false,
-      error: 'حسابی با این شماره موبایل پیدا نشد؛ ابتدا از تب «ساخت حساب جدید» ثبت‌نام کن.',
+export const NATIVE_AUTH_REDIRECT = 'ir.zaviyepenhan.game://auth-callback';
+
+/** Handles the deep link the OAuth flow returns to (PKCE code exchange). */
+export async function handleAuthDeepLink(url: string): Promise<boolean> {
+  const sb = getSupabase();
+  if (!sb || !url.startsWith(NATIVE_AUTH_REDIRECT)) return false;
+  try {
+    const { Browser } = await import('@capacitor/browser');
+    Browser.close().catch(() => {});
+  } catch {
+    // ignore
+  }
+  const query = url.split('?')[1]?.split('#')[0] ?? '';
+  const code = new URLSearchParams(query).get('code');
+  if (!code) return false;
+  const { error } = await sb.auth.exchangeCodeForSession(code);
+  return !error;
+}
+
+/** Builds the app session after Supabase signs the player in, creates the profile
+ * (and the server-side one-time 100-coin bonus) and loads the stored progress. */
+export async function completeSignIn(session: Session): Promise<AccountAuthResult> {
+  const sb = getSupabase();
+  if (!sb) return { ok: false, error: NOT_CONFIGURED_FA };
+  try {
+    const deviceId = await getDeviceId();
+    const { data: prof, error: profErr } = await sb.rpc('zp_ensure_profile', { p_device: deviceId || null });
+    if (profErr) return { ok: false, error: NETWORK_FA };
+    const { data: saveRow } = await sb
+      .from('game_saves')
+      .select('save_data')
+      .eq('user_id', session.user.id)
+      .maybeSingle();
+    const meta = (session.user.user_metadata || {}) as Record<string, string>;
+    const appSession: CloudAccountSession = {
+      userId: session.user.id,
+      email: session.user.email || '',
+      displayName: meta.full_name || meta.name || '',
+      inviteCode: (prof as { invite_code?: string } | null)?.invite_code || '',
+      mode: 'cloud',
+      lastSyncedAt: Date.now(),
     };
+    saveAccountSession(appSession);
+    const restored = (saveRow?.save_data as CloudSaveSnapshot | undefined) ?? undefined;
+    return { ok: true, session: appSession, restoredSnapshot: restored, isNewAccount: !restored };
+  } catch {
+    return { ok: false, error: NETWORK_FA };
   }
-
-  const candidateHash = await hashPasswordForPreview(phoneCheck.phone, password);
-  if (candidateHash !== existing.passwordHash) {
-    return {
-      ok: false,
-      error: 'رمز عبور وارد شده صحیح نیست.',
-    };
-  }
-
-  const now = Date.now();
-  const session: CloudAccountSession = {
-    phone: phoneCheck.phone,
-    token: `preview_${phoneCheck.phone}_${now}`,
-    mode: 'preview',
-    lastSyncedAt: now,
-  };
-  saveAccountSession(session);
-
-  // If the stored snapshot is older or missing, keep the richer progress cleanly
-  const restored = existing.snapshot ?? buildCloudSaveSnapshot(currentState, now);
-  return {
-    ok: true,
-    session,
-    restoredSnapshot: restored,
-    isNewAccount: false,
-  };
 }
 
 export async function syncCloudProgress(
   session: CloudAccountSession,
   state: PlayerState
 ): Promise<CloudSyncResult> {
+  const sb = getSupabase();
+  if (!sb) return { ok: false, error: NOT_CONFIGURED_FA };
   const now = Date.now();
   const snapshot = buildCloudSaveSnapshot(state, now);
-  const remoteUrl = buildCloudAccountEndpoint('/api/cloud/sync');
-
-  if (remoteUrl && session.mode === 'cloud') {
-    try {
-      const response = await fetch(remoteUrl, {
-        method: 'POST',
-        headers: {
-          'Content-Type': 'application/json',
-          Authorization: `Bearer ${session.token}`,
-        },
-        body: JSON.stringify({
-          phone: session.phone,
-          saveData: snapshot,
-        }),
-      });
-      if (!response.ok) {
-        return {
-          ok: false,
-          error: 'همگام‌سازی ابری انجام نشد؛ کمی بعد دوباره تلاش کن.',
-        };
-      }
-      const nextSession: CloudAccountSession = { ...session, lastSyncedAt: now };
-      saveAccountSession(nextSession);
-      return { ok: true, syncedAt: now, mode: 'cloud' };
-    } catch {
-      return {
-        ok: false,
-        error: 'اتصال اینترنت برای همگام‌سازی ابری در دسترس نیست.',
-      };
-    }
+  const starsTotal = Object.values(snapshot.stars).reduce((a, b) => a + (Number(b) || 0), 0);
+  try {
+    const { error } = await sb.from('game_saves').upsert({
+      user_id: session.userId,
+      save_data: snapshot,
+      coins: snapshot.coins,
+      level: snapshot.level,
+      stars_total: starsTotal,
+      solved_count: snapshot.solvedStages.length,
+      updated_at: new Date(now).toISOString(),
+    });
+    if (error) return { ok: false, error: 'همگام‌سازی ابری انجام نشد؛ کمی بعد دوباره تلاش کن.' };
+    saveAccountSession({ ...session, lastSyncedAt: now });
+    return { ok: true, syncedAt: now, mode: 'cloud' };
+  } catch {
+    return { ok: false, error: 'اتصال اینترنت برای همگام‌سازی ابری در دسترس نیست.' };
   }
+}
 
-  // Local preview vault sync
-  const vault = readLocalVault();
-  if (vault[session.phone]) {
-    vault[session.phone] = {
-      ...vault[session.phone],
-      snapshot,
+export interface CoinGrantClaim {
+  total: number;
+  reasons: string[];
+  friendsJoined: number;
+  friendsSolved: number;
+  referralCoins: number;
+}
+
+/** Collects every server-side reward that is due (exactly once). */
+export async function claimServerCoinGrants(): Promise<CoinGrantClaim | null> {
+  const sb = getSupabase();
+  if (!sb) return null;
+  try {
+    const { data, error } = await sb.rpc('zp_claim_coin_grants');
+    if (error || !data) return null;
+    const d = data as Record<string, unknown>;
+    return {
+      total: Number(d.total) || 0,
+      reasons: Array.isArray(d.reasons) ? (d.reasons as string[]) : [],
+      friendsJoined: Number(d.friends_joined) || 0,
+      friendsSolved: Number(d.friends_solved) || 0,
+      referralCoins: Number(d.referral_coins) || 0,
     };
-    writeLocalVault(vault);
+  } catch {
+    return null;
   }
-  const nextSession: CloudAccountSession = { ...session, lastSyncedAt: now };
-  saveAccountSession(nextSession);
-  return { ok: true, syncedAt: now, mode: 'preview' };
 }
 
-export function logoutCloudAccount(): void {
-  saveAccountSession(null);
+const REFERRAL_ERRORS_FA: Record<string, string> = {
+  not_authenticated: 'برای ثبت کد دعوت اول از تنظیمات با حساب گوگل وارد شو.',
+  no_profile: 'برای ثبت کد دعوت اول از تنظیمات با حساب گوگل وارد شو.',
+  already_redeemed: 'تو قبلاً یک کد دعوت ثبت کرده‌ای؛ هر حساب فقط یک بار می‌تواند کد دعوت بزند.',
+  too_late: 'کد دعوت فقط تا ۷ روز بعد از ساخت حساب قابل ثبت است.',
+  invalid_code: 'کد دعوت نامعتبر است.',
+  own_code: 'نمی‌توانی کد دعوت خودت را ثبت کنی.',
+  same_device: 'کد دعوت روی همان گوشی صاحب کد قابل استفاده نیست.',
+  device_used: 'روی این گوشی قبلاً کد دعوت ثبت شده است.',
+  inviter_limit: 'سقف دعوت صاحب این کد برای امروز پر شده؛ بعداً امتحان کن.',
+};
+
+export async function redeemReferralOnServer(
+  code: string
+): Promise<{ ok: true; reward: number } | { ok: false; error: string }> {
+  const sb = getSupabase();
+  if (!sb) return { ok: false, error: NOT_CONFIGURED_FA };
+  try {
+    const deviceId = await getDeviceId();
+    const { data, error } = await sb.rpc('zp_redeem_referral', {
+      p_code: code.trim().toUpperCase(),
+      p_device: deviceId || null,
+    });
+    if (error || !data) return { ok: false, error: NETWORK_FA };
+    const d = data as { ok?: boolean; reward?: number; error?: string };
+    if (!d.ok) return { ok: false, error: REFERRAL_ERRORS_FA[d.error || ''] || 'ثبت کد دعوت انجام نشد.' };
+    return { ok: true, reward: Number(d.reward) || REFERRAL_BONUS_COINS };
+  } catch {
+    return { ok: false, error: NETWORK_FA };
+  }
 }
+
+export async function logoutCloudAccount(): Promise<void> {
+  saveAccountSession(null);
+  const sb = getSupabase();
+  if (sb) await sb.auth.signOut().catch(() => {});
+}
+
+export { isSupabaseConfigured };
