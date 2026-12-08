@@ -12,8 +12,8 @@ export const CLOUD_API_BASE_URL = 'https://zaviye-penhan-api.hh09981960321.worke
  * The anon key is a public client key; all data is protected by row-level security.
  */
 export const SUPABASE_CONFIG = {
-  URL: '',
-  ANON_KEY: '',
+  URL: 'https://upfacxrhhpjevcreuwft.supabase.co',
+  ANON_KEY: '***REMOVED***',
 } as const;
 
 export const CLOUD_CONFIG = {
