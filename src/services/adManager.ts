@@ -26,6 +26,43 @@ export interface ExternalAdBridge {
 export type AdBridgeMode = 'preview' | 'native';
 
 export const INTERSTITIAL_MIN_COOLDOWN_MS = 4 * 60 * 1000; // 4 minutes
+// Gentle pacing: at most 4 between-case interstitials per day, none right after
+// the player chose to watch a rewarded ad, and none ever for paying players.
+export const INTERSTITIAL_DAILY_CAP = 4;
+export const REWARDED_GRACE_MS = 5 * 60 * 1000;
+const INTERSTITIAL_DAY_KEY = 'zavieh_penhan_interstitial_day_v1';
+const LAST_REWARDED_KEY = 'zavieh_penhan_last_rewarded_v1';
+export const PAID_PLAYER_KEY = 'zavieh_penhan_paid_player_v1';
+
+function readNum(key: string): number {
+  if (typeof window === 'undefined') return 0;
+  try { const n = Number(window.localStorage.getItem(key)); return Number.isFinite(n) ? n : 0; } catch { return 0; }
+}
+function writeStr(key: string, v: string): void {
+  if (typeof window === 'undefined') return;
+  try { window.localStorage.setItem(key, v); } catch { /* ignore */ }
+}
+function todayKey(nowMs: number): string { return new Date(nowMs).toISOString().slice(0, 10); }
+function interstitialsShownToday(nowMs: number): number {
+  if (typeof window === 'undefined') return 0;
+  try {
+    const raw = window.localStorage.getItem(INTERSTITIAL_DAY_KEY) || '';
+    const [day, count] = raw.split('|');
+    return day === todayKey(nowMs) ? Number(count) || 0 : 0;
+  } catch { return 0; }
+}
+function bumpInterstitialsToday(nowMs: number): void {
+  writeStr(INTERSTITIAL_DAY_KEY, `${todayKey(nowMs)}|${interstitialsShownToday(nowMs) + 1}`);
+}
+export function markRewardedWatched(nowMs: number = Date.now()): void { writeStr(LAST_REWARDED_KEY, String(nowMs)); }
+export function markPaidPlayer(): void { writeStr(PAID_PLAYER_KEY, '1'); }
+export function isInterstitialPacingOk(nowMs: number = Date.now()): boolean {
+  if (readNum(PAID_PLAYER_KEY) === 1) return false;
+  if (interstitialsShownToday(nowMs) >= INTERSTITIAL_DAILY_CAP) return false;
+  const lastRewarded = readNum(LAST_REWARDED_KEY);
+  if (lastRewarded > 0 && nowMs - lastRewarded < REWARDED_GRACE_MS) return false;
+  return true;
+}
 export const INTERSTITIAL_MIN_STAGE_ID = 3; // Never on Stage 1 or Stage 2
 export const AD_FAILURE_TOAST_FA =
   'تبلیغ کامل دیده نشد یا در دسترس نیست؛ چند لحظه بعد دوباره امتحان کن';
@@ -121,6 +158,7 @@ export async function requestRewardedAd(
     try {
       const res = await nativeBridge.showRewardedAd(placementKey);
       if (res && res.completed === true) {
+        markRewardedWatched();
         return { action: 'completed_native' };
       }
       return { action: 'failed', errorMessage: AD_FAILURE_TOAST_FA };
@@ -144,7 +182,7 @@ export async function triggerPostCaseInterstitialIfEligible(
 ): Promise<boolean> {
   const nowMs = options.nowMs ?? Date.now();
   const lastShown = loadLastInterstitialTimestamp();
-  if (!canShowPostCaseInterstitial(caseId, lastShown, nowMs)) {
+  if (!canShowPostCaseInterstitial(caseId, lastShown, nowMs) || !isInterstitialPacingOk(nowMs)) {
     return false;
   }
   if (options.simulateFailure) {
@@ -161,6 +199,7 @@ export async function triggerPostCaseInterstitialIfEligible(
   try {
     await nativeBridge.showInterstitialAd('interstitial_post_case');
     saveLastInterstitialTimestamp(nowMs);
+    bumpInterstitialsToday(nowMs);
     return true;
   } catch {
     return false;

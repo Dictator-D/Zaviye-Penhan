@@ -1,3 +1,4 @@
+import { markPaidPlayer } from './adManager';
 /**
  * Centralized Myket In-App Billing Bridge for «زاویه پنهان: با هوش مصنوعی»
  *
@@ -167,6 +168,7 @@ export async function initiateMyketBundlePurchase(
     try {
       const res = await nativeBridge.purchaseProduct(productKey);
       if (res && res.purchased === true && res.verified === true) {
+        markPaidPlayer(); // paying players never see interstitials
         return {
           status: 'verified',
           bundle,
