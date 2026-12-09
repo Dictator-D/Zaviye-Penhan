@@ -1,14 +1,39 @@
 import type { AudioSettings } from '../types/game';
 
+/**
+ * Background music: an original procedural loop (scripts/music/generate_ambient.py),
+ * shipped as public/audio/noir_ambient.ogg. The file holds MUSIC_PAD_S of wrapped audio
+ * on both sides of a MUSIC_LOOP_S loop; every pass plays [PAD - XF, PAD + LOOP] and the
+ * next pass starts LOOP later, so consecutive passes crossfade over XF seconds in
+ * well-conditioned audio (gapless and click-free whatever the context sample rate).
+ */
+export const MUSIC_URL = 'audio/noir_ambient.ogg';
+export const MUSIC_LOOP_S = 64;
+export const MUSIC_PAD_S = 0.5;
+export const MUSIC_XF_S = 0.06;
+/** Music bus level at volume 1.0 (the file is mastered at about -20 LUFS). */
+const MUSIC_BUS_MAX = 0.55;
+
+export type MusicPauseReason = 'background' | 'ad' | 'preview_ad';
+
 class NoirSoundEngine {
   private ctx: AudioContext | null = null;
   private masterGain: GainNode | null = null;
   private musicGain: GainNode | null = null;
+  private musicDuckGain: GainNode | null = null;
   private sfxGain: GainNode | null = null;
-  private vinylNode: AudioBufferSourceNode | null = null;
-  private musicTimer: number | null = null;
-  private noteIndex = 0;
   private isMusicRunning = false;
+  private unlocked = false;
+
+  private musicBuffer: AudioBuffer | null = null;
+  private musicLoading: Promise<AudioBuffer | null> | null = null;
+  private musicSources: Array<{ src: AudioBufferSourceNode; gain: GainNode }> = [];
+  private nextPassAt = 0;
+  private musicTimer: number | null = null;
+  private musicVolume = 0.6;
+  private duckLevel = 1;
+  private pauseReasons = new Set<MusicPauseReason>();
+  private suspendTimer: number | null = null;
 
   private settings: AudioSettings = {
     masterMuted: false,
@@ -26,14 +51,17 @@ class NoirSoundEngine {
       this.ctx = new AudioCtx();
       this.masterGain = this.ctx.createGain();
       this.musicGain = this.ctx.createGain();
+      this.musicDuckGain = this.ctx.createGain();
       this.sfxGain = this.ctx.createGain();
+      this.musicGain.gain.value = 0;
 
+      this.musicDuckGain.connect(this.musicGain);
       this.musicGain.connect(this.masterGain);
       this.sfxGain.connect(this.masterGain);
       this.masterGain.connect(this.ctx.destination);
       this.applySettings();
     }
-    if (this.ctx.state === 'suspended') {
+    if (this.ctx.state === 'suspended' && !this.pauseReasons.has('background')) {
       this.ctx.resume().catch(() => {});
     }
     return this.ctx;
@@ -44,123 +72,162 @@ class NoirSoundEngine {
     this.applySettings();
     if (this.settings.masterMuted || !this.settings.musicEnabled) {
       this.stopMusic();
-    } else if (this.ctx && this.ctx.state === 'running') {
+    } else if (this.unlocked) {
       this.startMusic();
     }
+  }
+
+  /** 0..1 music volume (settings slider). */
+  public setMusicVolume(volume: number): void {
+    const v = Number.isFinite(volume) ? Math.min(1, Math.max(0, volume)) : 0.6;
+    this.musicVolume = v;
+    this.applySettings();
+  }
+
+  /** Softly lowers the music (e.g. while the player reads a case). 1 = no ducking. */
+  public setMusicDuck(level: number): void {
+    this.duckLevel = Math.min(1, Math.max(0, level));
+    if (!this.ctx || !this.musicDuckGain) return;
+    this.musicDuckGain.gain.setTargetAtTime(this.duckLevel, this.ctx.currentTime, 0.6);
+  }
+
+  /** Pause / resume the music for a reason (app in background, an ad on screen). */
+  public setMusicPaused(reason: MusicPauseReason, paused: boolean): void {
+    const had = this.pauseReasons.size > 0;
+    if (paused) this.pauseReasons.add(reason);
+    else this.pauseReasons.delete(reason);
+    const has = this.pauseReasons.size > 0;
+    if (!this.ctx) return;
+    this.applySettings();
+    if (this.suspendTimer !== null) {
+      clearTimeout(this.suspendTimer);
+      this.suspendTimer = null;
+    }
+    if (this.pauseReasons.has('background')) {
+      // fade out, then freeze the whole audio clock so scheduled passes stay aligned
+      this.suspendTimer = window.setTimeout(() => {
+        this.suspendTimer = null;
+        if (this.ctx && this.pauseReasons.has('background')) this.ctx.suspend().catch(() => {});
+      }, 350);
+    } else if (had && !this.pauseReasons.has('background') && this.ctx.state === 'suspended' && this.unlocked) {
+      this.ctx.resume().catch(() => {});
+    }
+    if (!has && this.unlocked) this.startMusic();
+  }
+
+  public isMusicPaused(): boolean {
+    return this.pauseReasons.size > 0;
+  }
+
+  private targetMusicLevel(): number {
+    if (this.settings.masterMuted || !this.settings.musicEnabled || this.pauseReasons.size > 0) return 0;
+    // perceptual (squared) slider curve
+    return MUSIC_BUS_MAX * this.musicVolume * this.musicVolume;
   }
 
   private applySettings(): void {
     if (!this.ctx || !this.masterGain || !this.musicGain || !this.sfxGain) return;
     const now = this.ctx.currentTime;
     this.masterGain.gain.setTargetAtTime(this.settings.masterMuted ? 0 : 0.85, now, 0.04);
-    this.musicGain.gain.setTargetAtTime(this.settings.musicEnabled ? 0.22 : 0, now, 0.08);
+    this.musicGain.gain.setTargetAtTime(this.targetMusicLevel(), now, 0.25);
     this.sfxGain.gain.setTargetAtTime(this.settings.sfxEnabled ? 0.72 : 0, now, 0.03);
+    if (this.musicDuckGain) this.musicDuckGain.gain.setTargetAtTime(this.duckLevel, now, 0.6);
   }
 
+  /** Called on the first user gesture: audio may only start after one. */
   public unlockAndStartAmbience(): void {
     const ctx = this.ensureContext();
     if (!ctx) return;
+    this.unlocked = true;
     if (!this.settings.masterMuted && this.settings.musicEnabled) {
       this.startMusic();
     }
   }
 
+  private loadMusic(ctx: AudioContext): Promise<AudioBuffer | null> {
+    if (this.musicBuffer) return Promise.resolve(this.musicBuffer);
+    if (!this.musicLoading) {
+      const base = (import.meta as unknown as { env?: { BASE_URL?: string } }).env?.BASE_URL ?? '/';
+      this.musicLoading = fetch(`${base}${MUSIC_URL}`)
+        .then((r) => (r.ok ? r.arrayBuffer() : Promise.reject(new Error(String(r.status)))))
+        .then(
+          (data) =>
+            new Promise<AudioBuffer>((resolve, reject) => {
+              // callback form for older Android WebViews
+              const p = ctx.decodeAudioData(data, resolve, reject);
+              if (p && typeof (p as Promise<AudioBuffer>).catch === 'function') {
+                (p as Promise<AudioBuffer>).catch(reject);
+              }
+            })
+        )
+        .then((buf) => {
+          this.musicBuffer = buf;
+          return buf;
+        })
+        .catch(() => {
+          this.musicLoading = null; // allow a retry on the next start
+          return null;
+        });
+    }
+    return this.musicLoading;
+  }
+
   public startMusic(): void {
     if (this.isMusicRunning || this.settings.masterMuted || !this.settings.musicEnabled) return;
     const ctx = this.ensureContext();
-    if (!ctx || !this.musicGain) return;
+    if (!ctx || !this.musicDuckGain) return;
     this.isMusicRunning = true;
-
-    // Gentle vinyl crackle loop
-    try {
-      const sampleRate = ctx.sampleRate;
-      const length = sampleRate * 3;
-      const buffer = ctx.createBuffer(1, length, sampleRate);
-      const data = buffer.getChannelData(0);
-      for (let i = 0; i < length; i++) {
-        // Ultra-subtle dust & sparse warm pops
-        const baseNoise = (Math.random() * 2 - 1) * 0.009;
-        const pop = Math.random() > 0.9992 ? (Math.random() * 2 - 1) * 0.14 : 0;
-        data[i] = baseNoise + pop;
+    this.applySettings();
+    this.loadMusic(ctx).then((buf) => {
+      if (!buf || !this.isMusicRunning || !this.ctx) {
+        if (!buf) this.isMusicRunning = false;
+        return;
       }
-      const source = ctx.createBufferSource();
-      source.buffer = buffer;
-      source.loop = true;
+      if (this.musicSources.length === 0) {
+        this.nextPassAt = this.ctx.currentTime + 0.05;
+        this.scheduleMusicPasses();
+      }
+      if (this.musicTimer === null) {
+        this.musicTimer = window.setInterval(() => this.scheduleMusicPasses(), 2000);
+      }
+    });
+  }
 
-      const filter = ctx.createBiquadFilter();
-      filter.type = 'bandpass';
-      filter.frequency.value = 1800;
-      filter.Q.value = 0.7;
-
-      const crackleGain = ctx.createGain();
-      crackleGain.gain.value = 0.22;
-
-      source.connect(filter);
-      filter.connect(crackleGain);
-      crackleGain.connect(this.musicGain);
-      source.start();
-      this.vinylNode = source;
-    } catch {
-      // Ignore audio hardware failures
+  /** Keeps one pass queued ahead of the audio clock. */
+  private scheduleMusicPasses(): void {
+    if (!this.ctx || !this.musicBuffer || !this.musicDuckGain || !this.isMusicRunning) return;
+    const ctx = this.ctx;
+    const buf = this.musicBuffer;
+    const loop = Math.min(MUSIC_LOOP_S, buf.duration - 2 * MUSIC_PAD_S);
+    if (!(loop > 1)) return;
+    // if the clock jumped past our schedule (e.g. throttled timers), restart cleanly
+    if (this.nextPassAt < ctx.currentTime - 0.5) this.nextPassAt = ctx.currentTime + 0.05;
+    while (this.nextPassAt < ctx.currentTime + 10) {
+      const startAt = this.nextPassAt;
+      const xf = MUSIC_XF_S;
+      const src = ctx.createBufferSource();
+      src.buffer = buf;
+      const gain = ctx.createGain();
+      const first = this.musicSources.length === 0;
+      gain.gain.setValueAtTime(0, startAt);
+      gain.gain.linearRampToValueAtTime(1, startAt + (first ? 1.5 : xf));
+      gain.gain.setValueAtTime(1, startAt + loop);
+      gain.gain.linearRampToValueAtTime(0, startAt + loop + xf);
+      src.connect(gain);
+      gain.connect(this.musicDuckGain);
+      src.start(startAt, MUSIC_PAD_S - xf, loop + xf);
+      const entry = { src, gain };
+      this.musicSources.push(entry);
+      src.onended = () => {
+        try {
+          gain.disconnect();
+        } catch {
+          // ignore
+        }
+        this.musicSources = this.musicSources.filter((e) => e !== entry);
+      };
+      this.nextPassAt = startAt + loop;
     }
-
-    // Dark noir minor chord progression arpeggio (D minor 9 -> Bb maj7 -> G minor 7 -> A7b9)
-    const melodyHz = [
-      293.66, 349.23, 440.0, 329.63,
-      233.08, 293.66, 349.23, 440.0,
-      196.0, 233.08, 293.66, 349.23,
-      220.0, 277.18, 329.63, 293.66,
-    ];
-    const bassHz = [146.83, 116.54, 98.0, 110.0];
-
-    const scheduleStep = () => {
-      if (!this.isMusicRunning || !this.ctx || !this.musicGain || this.settings.masterMuted) return;
-      const now = this.ctx.currentTime;
-      const freq = melodyHz[this.noteIndex % melodyHz.length];
-
-      // Muted noir electric keys voice
-      const osc = this.ctx.createOscillator();
-      const gain = this.ctx.createGain();
-      const filter = this.ctx.createBiquadFilter();
-
-      osc.type = 'triangle';
-      osc.frequency.setValueAtTime(freq, now);
-
-      filter.type = 'lowpass';
-      filter.frequency.setValueAtTime(980, now);
-      filter.frequency.exponentialRampToValueAtTime(340, now + 1.4);
-
-      gain.gain.setValueAtTime(0.0001, now);
-      gain.gain.linearRampToValueAtTime(0.16, now + 0.06);
-      gain.gain.exponentialRampToValueAtTime(0.0001, now + 1.55);
-
-      osc.connect(filter);
-      filter.connect(gain);
-      gain.connect(this.musicGain);
-      osc.start(now);
-      osc.stop(now + 1.6);
-
-      // Deep noir upright bass every 4 beats
-      if (this.noteIndex % 4 === 0) {
-        const bFreq = bassHz[Math.floor(this.noteIndex / 4) % bassHz.length];
-        const bOsc = this.ctx.createOscillator();
-        const bGain = this.ctx.createGain();
-        bOsc.type = 'sine';
-        bOsc.frequency.setValueAtTime(bFreq, now);
-        bGain.gain.setValueAtTime(0.0001, now);
-        bGain.gain.linearRampToValueAtTime(0.24, now + 0.08);
-        bGain.gain.exponentialRampToValueAtTime(0.0001, now + 2.4);
-        bOsc.connect(bGain);
-        bGain.connect(this.musicGain);
-        bOsc.start(now);
-        bOsc.stop(now + 2.5);
-      }
-
-      this.noteIndex += 1;
-    };
-
-    scheduleStep();
-    this.musicTimer = window.setInterval(scheduleStep, 1180);
   }
 
   public stopMusic(): void {
@@ -169,14 +236,30 @@ class NoirSoundEngine {
       clearInterval(this.musicTimer);
       this.musicTimer = null;
     }
-    if (this.vinylNode) {
+    const ctx = this.ctx;
+    const sources = this.musicSources;
+    this.musicSources = [];
+    if (!ctx) return;
+    const now = ctx.currentTime;
+    for (const { src, gain } of sources) {
       try {
-        this.vinylNode.stop();
-        this.vinylNode.disconnect();
+        gain.gain.cancelScheduledValues(now);
+        gain.gain.setValueAtTime(gain.gain.value, now);
+        gain.gain.linearRampToValueAtTime(0, now + 0.4);
+        src.stop(now + 0.45);
       } catch {
         // Ignore already stopped
       }
-      this.vinylNode = null;
+    }
+  }
+
+  /** Runs a native ad with the music paused, then resumes it. */
+  public async withMusicPausedForAd<T>(run: () => Promise<T>): Promise<T> {
+    this.setMusicPaused('ad', true);
+    try {
+      return await run();
+    } finally {
+      this.setMusicPaused('ad', false);
     }
   }
 

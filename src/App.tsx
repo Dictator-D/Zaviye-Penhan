@@ -70,6 +70,15 @@ import type {
   VerdictType,
 } from './types/game';
 import { soundEngine } from './audio/soundEngine';
+import {
+  READING_DUCK_LEVEL,
+  loadDeviceSettings,
+  saveDeviceSettings,
+  type DeviceSettings,
+} from './logic/settings';
+import { getNativeAppVersion, setNativeNotificationsEnabled } from './native/androidBridges';
+import { SettingsModal } from './components/SettingsModal';
+import { MotionPreferenceProvider } from './components/MotionPreference';
 import { IntroScreen } from './components/IntroScreen';
 import { TopHud } from './components/TactileUI';
 import { CoinFlyOverlay, type CoinBurstEvent } from './components/CoinFlyOverlay';
@@ -141,6 +150,11 @@ export default function App() {
   const [openCaseId, setOpenCaseId] = useState<number | null>(null);
   const [tutorialOpen, setTutorialOpen] = useState(false);
   const [profileModalOpen, setProfileModalOpen] = useState(false);
+  const [settingsOpen, setSettingsOpen] = useState(false);
+  const [deviceSettings, setDeviceSettings] = useState<DeviceSettings>(() => loadDeviceSettings());
+  const [appVersion, setAppVersion] = useState<string>(() =>
+    typeof __APP_VERSION__ === 'string' ? __APP_VERSION__ : ''
+  );
   const [dailyStreakModalOpen, setDailyStreakModalOpen] = useState(false);
   const [luckyWheelOpen, setLuckyWheelOpen] = useState(false);
   const [videoSpinTriggerKey, setVideoSpinTriggerKey] = useState(0);
@@ -374,6 +388,64 @@ export default function App() {
   useEffect(() => {
     soundEngine.updateSettings(state.audio);
   }, [state.audio]);
+
+  /* ==================== SETTINGS (device preferences) ==================== */
+  const updateDeviceSettings = useCallback((patch: Partial<DeviceSettings>) => {
+    setDeviceSettings((prev) => ({ ...prev, ...patch }));
+  }, []);
+
+  useEffect(() => {
+    saveDeviceSettings(deviceSettings);
+    soundEngine.setMusicVolume(deviceSettings.musicVolume);
+  }, [deviceSettings]);
+
+  useEffect(() => {
+    if (deviceSettings.reduceMotion) document.documentElement.dataset.reduceMotion = '1';
+    else delete document.documentElement.dataset.reduceMotion;
+  }, [deviceSettings.reduceMotion]);
+
+  const phoneNotificationsMounted = useRef(false);
+  useEffect(() => {
+    // the native bridge mirrors the stored choice at launch; only push real changes here
+    if (!phoneNotificationsMounted.current) {
+      phoneNotificationsMounted.current = true;
+      return;
+    }
+    setNativeNotificationsEnabled(deviceSettings.phoneNotifications).catch(() => {});
+  }, [deviceSettings.phoneNotifications]);
+
+  useEffect(() => {
+    getNativeAppVersion().then((v) => {
+      if (v) setAppVersion(v);
+    });
+  }, []);
+
+  // Music: quieter while a case is being read (if enabled in Settings)
+  useEffect(() => {
+    soundEngine.setMusicDuck(openCaseId !== null && deviceSettings.duckMusicWhileReading ? READING_DUCK_LEVEL : 1);
+  }, [openCaseId, deviceSettings.duckMusicWhileReading]);
+
+  // Music: pause while the app is in the background, resume when it comes back
+  useEffect(() => {
+    const onVisibility = () => soundEngine.setMusicPaused('background', document.hidden);
+    document.addEventListener('visibilitychange', onVisibility);
+    let removeAppState: (() => void) | null = null;
+    let cancelled = false;
+    import('@capacitor/core').then(async ({ Capacitor }) => {
+      if (!Capacitor.isNativePlatform() || cancelled) return;
+      const { App: CapApp } = await import('@capacitor/app');
+      const handle = await CapApp.addListener('appStateChange', ({ isActive }) => {
+        soundEngine.setMusicPaused('background', !isActive);
+      });
+      if (cancelled) handle.remove();
+      else removeAppState = () => handle.remove();
+    }).catch(() => {});
+    return () => {
+      cancelled = true;
+      document.removeEventListener('visibilitychange', onVisibility);
+      removeAppState?.();
+    };
+  }, []);
 
   // Mirror state machine to document.body.dataset.state
   useEffect(() => {
@@ -946,10 +1018,18 @@ export default function App() {
   const inboxUserId = accountSession?.userId ?? null;
   const [pendingCoinClaim, setPendingCoinClaim] = useState(false);
 
+  const inboxPreviewEnabledRef = useRef(deviceSettings.inboxPreview);
+  inboxPreviewEnabledRef.current = deviceSettings.inboxPreview;
+
+  // Music: silent while the (browser preview) rewarded video overlay is on screen
+  useEffect(() => {
+    soundEngine.setMusicPaused('preview_ad', videoOverlay !== null);
+  }, [videoOverlay]);
+
   const handleFreshNotifications = useCallback(
     (fresh: InboxNotification[]) => {
       const newest = [...fresh].sort((a, b) => Date.parse(b.createdAt) - Date.parse(a.createdAt))[0];
-      if (newest) setInboxPreview(newest);
+      if (newest && inboxPreviewEnabledRef.current) setInboxPreview(newest);
       // a server coin grant arrived while playing: collect it (outside a case, see effect below)
       if (accountSession && fresh.some((n) => n.kind === 'coin')) setPendingCoinClaim(true);
     },
@@ -1337,6 +1417,7 @@ export default function App() {
     openCaseId != null ? allCases.find((c) => c.id === openCaseId) ?? null : null;
 
   return (
+    <MotionPreferenceProvider reduceMotion={deviceSettings.reduceMotion}>
     <div
       onPointerDown={handleFirstInteraction}
       className="min-h-[100dvh] w-full bg-[#060911] flex items-center justify-center sm:py-4"
@@ -1423,6 +1504,7 @@ export default function App() {
                   }
                 }}
                 inboxSlot={<InboxBell unread={inboxUnread} onOpen={openInbox} />}
+                onOpenSettings={() => setSettingsOpen(true)}
               />
 
               {/* Notification preview (compact, auto-hides) + full inbox panel */}
@@ -1595,6 +1677,10 @@ export default function App() {
               setState((prev) => ({ ...prev, audio }))
             }
             onOpenTutorial={() => setTutorialOpen(true)}
+            onOpenSettings={() => {
+              setProfileModalOpen(false);
+              setSettingsOpen(true);
+            }}
             onResetProgress={() => {
               const fresh = createInitialPlayerState();
               setState(fresh);
@@ -1603,6 +1689,30 @@ export default function App() {
               showToastMessage('تمام پیشرفت پرونده‌ها به حالت اولیه بازنشانی شد.');
             }}
             onClose={() => setProfileModalOpen(false)}
+          />
+        )}
+
+        {settingsOpen && (
+          <SettingsModal
+            audio={state.audio}
+            device={deviceSettings}
+            accountSession={accountSession}
+            appVersion={appVersion}
+            onChangeAudio={(audio: AudioSettings) => setState((prev) => ({ ...prev, audio }))}
+            onChangeDevice={updateDeviceSettings}
+            onOpenAccount={() => {
+              setSettingsOpen(false);
+              setAccountModalMode('register');
+            }}
+            onOpenProfile={() => {
+              setSettingsOpen(false);
+              setProfileModalOpen(true);
+            }}
+            onOpenTutorial={() => {
+              setSettingsOpen(false);
+              setTutorialOpen(true);
+            }}
+            onClose={() => setSettingsOpen(false)}
           />
         )}
 
@@ -1685,6 +1795,6 @@ export default function App() {
         </AnimatePresence>
       </main>
     </div>
+    </MotionPreferenceProvider>
   );
 }
-

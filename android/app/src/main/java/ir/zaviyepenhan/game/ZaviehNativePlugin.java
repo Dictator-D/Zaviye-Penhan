@@ -407,6 +407,14 @@ public class ZaviehNativePlugin extends Plugin {
         call.resolve();
     }
 
+    /** Settings screen: lets the player switch the segment notifications off/on. */
+    @PluginMethod
+    public void setNotificationsEnabled(PluginCall call) {
+        Boolean enabled = call.getBoolean("enabled", true);
+        ZaviehNotificationWorker.setEnabled(getContext(), enabled == null || enabled);
+        call.resolve();
+    }
+
     @PluginMethod
     public void requestNotificationPermission(PluginCall call) {
         JSObject ret = new JSObject();

@@ -7,6 +7,7 @@ import {
   FocusBulbIcon,
   GoldMedallionCoinIcon,
   PlusIcon,
+  SettingsGearIcon,
 } from './icons/DetectiveIcons';
 import { RollingNumber } from './RollingNumber';
 import { soundEngine } from '../audio/soundEngine';
@@ -120,6 +121,8 @@ interface TopHudProps {
   onTapFocusPill?: () => void;
   /** optional notification bell, overlaid on the avatar corner (takes no layout space) */
   inboxSlot?: React.ReactNode;
+  /** optional Settings gear chip, overlaid on the avatar's other corner (takes no layout space) */
+  onOpenSettings?: () => void;
 }
 
 export const TopHud: React.FC<TopHudProps> = ({
@@ -129,6 +132,7 @@ export const TopHud: React.FC<TopHudProps> = ({
   onGoToShop,
   onTapFocusPill,
   inboxSlot,
+  onOpenSettings,
 }) => {
   const rank = getDetectiveRank(state.xp);
   const ringRadius = 21;
@@ -239,6 +243,27 @@ export const TopHud: React.FC<TopHudProps> = ({
 
       {/* Notification bell: a small chip on the avatar's corner, so the HUD layout keeps its exact widths */}
       {inboxSlot && <div className="absolute top-[33px] right-[44px] z-10">{inboxSlot}</div>}
+
+      {/* Settings gear: same chip language as the bell, on the avatar's top corner (no layout change) */}
+      {onOpenSettings && (
+        <div className="absolute top-[5px] right-[45px] z-[11]">
+          <motion.button
+            type="button"
+            whileTap={{ scale: 0.9 }}
+            onClick={() => {
+              soundEngine.playClick();
+              onOpenSettings();
+            }}
+            data-testid="hud-settings-gear"
+            aria-label="تنظیمات"
+            className="relative w-[24px] h-[24px] rounded-full bg-[#151D2E] border-2 border-[#0B101B] flex items-center justify-center text-[#94A3B8] shadow-[0_2px_6px_rgba(4,7,15,0.55)] cursor-pointer"
+          >
+            {/* touch target grows up/sideways only, so it never steals taps from the bell below */}
+            <span className="absolute -top-[5px] -left-2 -right-2 -bottom-px rounded-full" aria-hidden="true" />
+            <SettingsGearIcon size={14} />
+          </motion.button>
+        </div>
+      )}
     </header>
   );
 };

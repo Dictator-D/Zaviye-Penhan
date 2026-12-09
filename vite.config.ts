@@ -4,8 +4,23 @@ import fs from 'fs';
 import path from 'path';
 import {defineConfig} from 'vite';
 
+/** App version shown in Settings: the Android versionName (single source of truth). */
+function readAppVersion(): string {
+  try {
+    const gradle = fs.readFileSync(path.resolve(__dirname, 'android/app/build.gradle'), 'utf8');
+    const m = gradle.match(/versionName\s+"([^"]+)"/);
+    if (m) return m[1];
+  } catch {
+    // fall through
+  }
+  return process.env.npm_package_version || '';
+}
+
 export default defineConfig(() => {
   return {
+    define: {
+      __APP_VERSION__: JSON.stringify(readAppVersion()),
+    },
     plugins: [
       react(),
       tailwindcss(),

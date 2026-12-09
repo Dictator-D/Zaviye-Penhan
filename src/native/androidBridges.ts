@@ -35,6 +35,7 @@ interface ZaviehNativePlugin {
     contentVersion: number;
   }): Promise<void>;
   requestNotificationPermission(): Promise<{ requested: boolean }>;
+  setNotificationsEnabled(opts: { enabled: boolean }): Promise<void>;
   getDeviceId(): Promise<{ deviceId: string }>;
 }
 
@@ -42,6 +43,17 @@ const ZaviehNative = registerPlugin<ZaviehNativePlugin>('ZaviehNative');
 
 const SEGMENT_STORAGE_KEY = 'zavieh_penhan_player_segment_v1';
 const NOTIF_ASKED_KEY = 'zavieh_penhan_notif_permission_asked_v1';
+const SETTINGS_KEY = 'zavieh_penhan_settings_v1'; // src/logic/settings.ts
+
+function notificationsWantedByPlayer(): boolean {
+  try {
+    const raw = window.localStorage.getItem(SETTINGS_KEY);
+    if (!raw) return true;
+    return (JSON.parse(raw) as { phoneNotifications?: unknown }).phoneNotifications !== false;
+  } catch {
+    return true;
+  }
+}
 
 function forwardSegment(snapshot: PlayerSegmentSnapshot | null | undefined): void {
   if (!snapshot || !snapshot.segment) return;
@@ -111,9 +123,12 @@ export async function initAndroidNativeBridges(): Promise<void> {
     forwardSegment((ev as CustomEvent<PlayerSegmentSnapshot>).detail);
   });
 
+  // Mirror the Settings choice to the native scheduler
+  ZaviehNative.setNotificationsEnabled({ enabled: notificationsWantedByPlayer() }).catch(() => undefined);
+
   // Ask for Android 13+ notification permission once, a little after launch
   try {
-    if (!window.localStorage.getItem(NOTIF_ASKED_KEY)) {
+    if (!window.localStorage.getItem(NOTIF_ASKED_KEY) && notificationsWantedByPlayer()) {
       window.setTimeout(() => {
         ZaviehNative.requestNotificationPermission()
           .then(() => window.localStorage.setItem(NOTIF_ASKED_KEY, '1'))
@@ -131,6 +146,31 @@ export async function getNativeDeviceId(): Promise<string> {
   try {
     const res = await ZaviehNative.getDeviceId();
     return res?.deviceId || '';
+  } catch {
+    return '';
+  }
+}
+
+/** Settings screen: turn the Android segment notifications on/off (no-op on the web). */
+export async function setNativeNotificationsEnabled(enabled: boolean): Promise<void> {
+  if (!Capacitor.isNativePlatform() || Capacitor.getPlatform() !== 'android') return;
+  try {
+    await ZaviehNative.setNotificationsEnabled({ enabled });
+    if (enabled) {
+      await ZaviehNative.requestNotificationPermission();
+      window.localStorage.setItem(NOTIF_ASKED_KEY, '1');
+    }
+  } catch {
+    // older native shell without the method: ignore
+  }
+}
+
+/** Native app version (versionName) on Android, '' elsewhere. */
+export async function getNativeAppVersion(): Promise<string> {
+  if (!Capacitor.isNativePlatform()) return '';
+  try {
+    const cfg = await ZaviehNative.getConfig();
+    return cfg?.versionName || '';
   } catch {
     return '';
   }

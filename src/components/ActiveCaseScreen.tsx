@@ -43,6 +43,7 @@ import { FocusBulbCapsule } from './TactileUI';
 import { RollingNumber } from './RollingNumber';
 import { askInterrogator, judgeFinalVerdict } from '../services/aiClient';
 import { soundEngine } from '../audio/soundEngine';
+import { useReducedMotionMode } from './MotionPreference';
 
 /** Optional message metadata passed with a recorded question (stable id = idempotency key). */
 export interface RecordQuestionMeta {
@@ -315,6 +316,7 @@ export const ActiveCaseScreen: React.FC<ActiveCaseScreenProps> = ({
   onOpenNextCase,
   onReplayCase,
 }) => {
+  const reducedMotionMode = useReducedMotionMode();
   const [inputTab, setInputTab] = useState<'question' | 'answer'>('question');
   const [dossierCollapsed, setDossierCollapsed] = useState(false);
   const [questionText, setQuestionText] = useState('');
@@ -648,7 +650,7 @@ export const ActiveCaseScreen: React.FC<ActiveCaseScreenProps> = ({
       </section>
 
       {/* LIVELY ANIMATED CHAT FEED (padding 12px 16px, 14px vertical gap) */}
-      <MotionConfig reducedMotion="user">
+      <MotionConfig reducedMotion={reducedMotionMode}>
       <div
         ref={scrollerRef}
         className="flex-1 min-h-0 overflow-y-auto overscroll-contain noir-scroll px-4 py-3"

@@ -1,3 +1,5 @@
+import { soundEngine } from '../audio/soundEngine';
+
 /**
  * Unified Ad Network Bridge & Placement Manager (Tapsell / Adivery / Myket-Ready)
  *
@@ -156,7 +158,7 @@ export async function requestRewardedAd(
       return { action: 'failed', errorMessage: AD_FAILURE_TOAST_FA };
     }
     try {
-      const res = await nativeBridge.showRewardedAd(placementKey);
+      const res = await soundEngine.withMusicPausedForAd(() => nativeBridge.showRewardedAd(placementKey));
       if (res && res.completed === true) {
         markRewardedWatched();
         return { action: 'completed_native' };
@@ -197,7 +199,8 @@ export async function triggerPostCaseInterstitialIfEligible(
   }
 
   try {
-    await nativeBridge.showInterstitialAd('interstitial_post_case');
+    const bridge = nativeBridge;
+    await soundEngine.withMusicPausedForAd(() => bridge.showInterstitialAd!('interstitial_post_case'));
     saveLastInterstitialTimestamp(nowMs);
     bumpInterstitialsToday(nowMs);
     return true;

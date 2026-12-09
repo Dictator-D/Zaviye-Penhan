@@ -18,6 +18,7 @@ import {
   SparkleBadgeIcon,
 } from './icons/DetectiveIcons';
 import { soundEngine } from '../audio/soundEngine';
+import { useReducedMotionMode } from './MotionPreference';
 
 /* ------------------------------------------------------------------ helpers */
 
@@ -115,9 +116,10 @@ export const InboxPreview: React.FC<InboxPreviewProps> = ({ item, onOpen, onDism
     const t = window.setTimeout(onDismiss, durationMs);
     return () => clearTimeout(t);
   }, [item, onDismiss, durationMs]);
+  const reducedMotion = useReducedMotionMode();
 
   return (
-    <MotionConfig reducedMotion="user">
+    <MotionConfig reducedMotion={reducedMotion}>
       <AnimatePresence>
         {item && (
           <motion.button
@@ -209,9 +211,10 @@ InboxRow.displayName = 'InboxRow';
 
 export const InboxPanel: React.FC<InboxPanelProps> = ({ open, items, unread, onClose, onMarkAllRead, onItemTap }) => {
   const now = useMemo(() => Date.now(), [open, items]); // eslint-disable-line react-hooks/exhaustive-deps
+  const reducedMotion = useReducedMotionMode();
 
   return (
-    <MotionConfig reducedMotion="user">
+    <MotionConfig reducedMotion={reducedMotion}>
       <AnimatePresence>
         {open && (
           <motion.div
