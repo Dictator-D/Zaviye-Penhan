@@ -87,6 +87,11 @@ export type FeedItem =
       questionNumber: number;
       maxQuestions: number;
       source: 'gemini' | 'offline';
+      /** client clock (ms) when the question was sent — optional, absent in old saves */
+      createdAt?: number;
+      /** Worker reply metadata (optional) */
+      serverId?: string;
+      serverTime?: number;
     }
   | {
       id: string;
@@ -100,6 +105,7 @@ export type FeedItem =
       attempt: string;
       feedback: string;
       remainingHearts: number;
+      createdAt?: number;
     };
 
 export interface CaseProgress {
@@ -168,6 +174,10 @@ export interface InterrogationResponse {
   hint?: string;
   source: 'gemini' | 'offline';
   modelUsed?: string;
+  /** Worker envelope (2026-12): server message id, echoed client id, server clock */
+  id?: string;
+  clientMsgId?: string | null;
+  serverTime?: number;
 }
 
 export interface FinalVerdictResponse {

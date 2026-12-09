@@ -1,15 +1,24 @@
-import React, { useEffect, useRef, useState } from 'react';
-import { AnimatePresence, motion } from 'motion/react';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { AnimatePresence, MotionConfig, motion } from 'motion/react';
 import { TIER_CONFIG } from '../data/cases';
 import {
   HEART_RECOVERY_COIN_COST,
   getAssignedDifficultyTier,
   getInstantSolveCost,
+  evaluateQuestionOffline,
   getNextClueInfo,
   toPersianDigits,
 } from '../logic/gameRules';
+import { feedRenderKeys, questionFeedId } from '../logic/chatFeed';
+import {
+  sendQuestion,
+  usePendingQuestion,
+  type PendingQuestion,
+} from '../services/interrogationQueue';
+import { useChatAutoScroll } from './useChatAutoScroll';
 import type {
   CaseProgress,
+  FeedItem,
   MysteryCase,
   PlayerState,
   VerdictType,
@@ -34,6 +43,14 @@ import { FocusBulbCapsule } from './TactileUI';
 import { RollingNumber } from './RollingNumber';
 import { askInterrogator, judgeFinalVerdict } from '../services/aiClient';
 import { soundEngine } from '../audio/soundEngine';
+
+/** Optional message metadata passed with a recorded question (stable id = idempotency key). */
+export interface RecordQuestionMeta {
+  id: string;
+  createdAt: number;
+  serverId?: string;
+  serverTime?: number;
+}
 
 export interface CaseSolveSummary {
   stars: 1 | 2 | 3;
@@ -61,7 +78,8 @@ interface ActiveCaseScreenProps {
     question: string,
     verdict: VerdictType,
     hint: string | undefined,
-    source: 'gemini' | 'offline'
+    source: 'gemini' | 'offline',
+    meta?: RecordQuestionMeta
   ) => void;
   onUnlockClue: (caseId: number, clueIndex: number, cost: number, text: string) => boolean;
   onRecordWrongVerdict: (caseId: number, attempt: string, feedback: string) => void;
@@ -110,6 +128,174 @@ const CONFETTI_PIECES = [
   { id: 12, x: 55, y: -78, r: -95, c: '#F8FAFC', w: 6, h: 6 },
 ];
 
+/* ==================== CHAT FEED (memoized, stable keys, no re-entry animations) ==================== */
+
+interface ChatFeedListProps {
+  feed: FeedItem[];
+  pending: PendingQuestion | null;
+}
+
+/**
+ * Renders the interrogation turns in array order.
+ *  - keys are the persisted feed ids (deduplicated for legacy saves), never indexes
+ *  - turns that already existed when the screen opened render in their final state
+ *    (no 12 springs firing at once when re-opening a long case)
+ *  - the optimistic question bubble uses the SAME key as the turn it becomes
+ *    (`qa-<clientMsgId>`), so when the reply lands the bubble stays put and only the
+ *    verdict badge animates in — no unmount/remount, no jump, nothing disappears
+ */
+const ChatFeedListInner: React.FC<ChatFeedListProps> = ({ feed, pending }) => {
+  // ids present on first render: shown without an entrance animation
+  const initialIdsRef = useRef<Set<string> | null>(null);
+  if (initialIdsRef.current === null) {
+    initialIdsRef.current = new Set(feed.map((f) => f.id));
+  }
+  const initialIds = initialIdsRef.current;
+  const keys = useMemo(() => feedRenderKeys(feed), [feed]);
+  const pendingKey = pending ? questionFeedId(pending.clientMsgId) : null;
+  const pendingAlreadyRecorded = pendingKey ? keys.includes(pendingKey) : false;
+
+  const nodes = feed.map((item, index) => {
+    const key = keys[index];
+    const animateIn = !initialIds.has(item.id);
+    if (item.kind === 'clue') {
+      return (
+        <motion.div
+          key={key}
+          initial={animateIn ? { opacity: 0, rotateX: -72, y: 12 } : false}
+          animate={{ opacity: 1, rotateX: 0, y: 0 }}
+          transition={{ type: 'spring', stiffness: 320, damping: 24 }}
+          style={{ transformPerspective: 800 }}
+          className="rounded-[20px] bg-[#221D14] border-2 border-[#F59E0B]/65 p-4 space-y-1.5 shadow-[0_8px_20px_rgba(4,7,15,0.45)]"
+        >
+          <div className="flex items-center gap-1.5 text-xs font-black text-[#FBBF24]">
+            <HeroMagnifierIcon size={16} />
+            <span>مدرک و سرنخ {toPersianDigits(item.clueIndex)}</span>
+          </div>
+          <p className="text-[13px] leading-[1.8] text-[#F8FAFC] break-words [overflow-wrap:anywhere]">
+            {item.text}
+          </p>
+        </motion.div>
+      );
+    }
+
+    if (item.kind === 'wrong_answer') {
+      return (
+        <motion.div
+          key={key}
+          initial={animateIn ? { opacity: 0, y: 14 } : false}
+          animate={{ opacity: 1, y: 0 }}
+          transition={{ type: 'spring', stiffness: 340, damping: 24 }}
+          className="space-y-2.5"
+        >
+          <div className="flex justify-start">
+            <div className="max-w-[84%] rounded-[20px] rounded-tr-[4px] bg-[#163138] border border-[#14B8A6]/50 px-4 py-2.5 text-xs text-[#F8FAFC] break-words [overflow-wrap:anywhere]">
+              <div className="text-[10px] font-black text-[#2DD4BF] mb-1">حدس نهایی تو</div>
+              <p className="leading-[1.8]">{item.attempt}</p>
+            </div>
+          </div>
+          <div className="flex justify-end">
+            <motion.div
+              initial={animateIn ? { opacity: 0, x: -18, scale: 0.92 } : false}
+              animate={{ opacity: 1, x: 0, scale: 1 }}
+              transition={{ type: 'spring', stiffness: 420, damping: 24 }}
+              className="max-w-[86%] rounded-[20px] rounded-tl-[4px] bg-[#28151D] border border-[#F43F5E]/65 px-4 py-3 space-y-1.5 shadow-[0_6px_16px_rgba(4,7,15,0.45)] break-words [overflow-wrap:anywhere]"
+            >
+              <div className="flex items-center justify-between gap-2">
+                <span className="inline-flex items-center gap-1 text-[11px] font-black text-[#FB7185]">
+                  <FocusBulbIcon size={15} active={false} cracking />
+                  ۱ لامپ تمرکز سوخت
+                </span>
+                <span className="text-[10px] font-bold text-[#94A3B8] tabular-nums shrink-0">
+                  باقی‌مانده: {toPersianDigits(item.remainingHearts)}
+                </span>
+              </div>
+              <p className="text-xs leading-[1.8] text-[#F8FAFC]">{item.feedback}</p>
+            </motion.div>
+          </div>
+        </motion.div>
+      );
+    }
+
+    // Standard Q&A Turn
+    const vMeta = VERDICT_META[item.verdict] ?? VERDICT_META.irrelevant;
+    return (
+      <div key={key} className="space-y-2.5">
+        {/* Player Question Bubble (same element as the optimistic bubble it replaces) */}
+        <motion.div
+          initial={animateIn ? { opacity: 0, y: 26, scale: 0.92 } : false}
+          animate={{ opacity: 1, y: 0, scale: 1 }}
+          transition={{ type: 'spring', stiffness: 380, damping: 24 }}
+          className="flex justify-start"
+        >
+          <div className="max-w-[84%] rounded-[20px] rounded-tr-[4px] bg-[#1E2942] border border-[#314369] px-4 py-2.5 text-[13px] leading-[1.8] text-[#F8FAFC] break-words [overflow-wrap:anywhere] shadow-[0_4px_12px_rgba(4,7,15,0.35)] transition-colors duration-300">
+            {item.question}
+          </div>
+        </motion.div>
+
+        {/* AI Investigator 3D-Lipped Verdict Badge + Counter + 1-line Investigator Note */}
+        <div className="flex justify-end">
+          <div className="max-w-[86%] flex flex-col items-end gap-1.5">
+            <motion.div
+              initial={animateIn ? { opacity: 0, x: -20, scale: 0.8 } : false}
+              animate={{ opacity: 1, x: 0, scale: 1 }}
+              transition={{ type: 'spring', stiffness: 460, damping: 22 }}
+              className="flex items-center gap-2"
+            >
+              <span className="text-[10px] font-bold text-[#94A3B8] tabular-nums whitespace-nowrap">
+                سؤال {toPersianDigits(item.questionNumber)} از{' '}
+                {toPersianDigits(item.maxQuestions)}
+              </span>
+              <span
+                className={`px-4 py-1.5 rounded-full text-xs font-black tracking-tight whitespace-nowrap leading-none ${vMeta.badgeClass}`}
+              >
+                {vMeta.label}
+              </span>
+            </motion.div>
+            {item.hint && (
+              <motion.div
+                initial={animateIn ? { opacity: 0, y: 6 } : false}
+                animate={{ opacity: 1, y: 0 }}
+                transition={{ delay: 0.08, duration: 0.2 }}
+                className="rounded-[16px] rounded-tl-[4px] bg-[#151D2E] border border-[#263450] px-3.5 py-2.5 text-[11.5px] leading-[1.8] text-[#94A3B8] text-right break-words [overflow-wrap:anywhere]"
+              >
+                {item.hint}
+              </motion.div>
+            )}
+          </div>
+        </div>
+      </div>
+    );
+  });
+
+  if (pending && pendingKey && !pendingAlreadyRecorded) {
+    // Optimistic Launched Question Bubble while AI Thinks — same key/structure as its QA turn
+    nodes.push(
+      <div key={pendingKey} className="space-y-2.5">
+        <motion.div
+          initial={{ opacity: 0, y: 38, scale: 0.88 }}
+          animate={{ opacity: 1, y: 0, scale: 1 }}
+          transition={{ type: 'spring', stiffness: 420, damping: 24 }}
+          className="flex justify-start"
+        >
+          <div className="max-w-[84%] rounded-[20px] rounded-tr-[4px] bg-[#1E2942] border border-[#F59E0B]/55 px-4 py-2.5 text-[13px] leading-[1.8] text-[#F8FAFC] break-words [overflow-wrap:anywhere] shadow-[0_4px_12px_rgba(4,7,15,0.35)] transition-colors duration-300">
+            {pending.question}
+          </div>
+        </motion.div>
+      </div>
+    );
+  }
+
+  return <>{nodes}</>;
+};
+
+const ChatFeedList = React.memo(
+  ChatFeedListInner,
+  (a, b) =>
+    a.pending === b.pending &&
+    (a.feed === b.feed || (a.feed.length === 0 && b.feed.length === 0))
+);
+
 export const ActiveCaseScreen: React.FC<ActiveCaseScreenProps> = ({
   caseItem,
   allCases,
@@ -133,9 +319,22 @@ export const ActiveCaseScreen: React.FC<ActiveCaseScreenProps> = ({
   const [dossierCollapsed, setDossierCollapsed] = useState(false);
   const [questionText, setQuestionText] = useState('');
   const [answerText, setAnswerText] = useState('');
-  const [pendingQuestion, setPendingQuestion] = useState<string | null>(null);
+  // In-flight question lives outside the component (survives back/re-open, one per case)
+  const pendingQuestion = usePendingQuestion(caseItem.id);
   const [sendLaunching, setSendLaunching] = useState(false);
-  const [isThinking, setIsThinking] = useState(false);
+  const [verdictThinking, setVerdictThinking] = useState(false);
+  const isThinking = pendingQuestion !== null || verdictThinking;
+  const verdictInFlightRef = useRef(false);
+  const mountedRef = useRef(true);
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+    };
+  }, []);
+  // latest callback, so a reply that lands after a re-render still records through it
+  const onRecordQuestionRef = useRef(onRecordQuestion);
+  onRecordQuestionRef.current = onRecordQuestion;
   const [cluesOpen, setCluesOpen] = useState(false);
   const [clueError, setClueError] = useState<string | null>(null);
   const [confirmInstantSolveOpen, setConfirmInstantSolveOpen] = useState(false);
@@ -143,14 +342,10 @@ export const ActiveCaseScreen: React.FC<ActiveCaseScreenProps> = ({
   const [victorySummary, setVictorySummary] = useState<CaseSolveSummary | null>(null);
   const [showHeartModal, setShowHeartModal] = useState(false);
 
-  const feedEndRef = useRef<HTMLDivElement | null>(null);
+  const { scrollerRef, contentRef, pinToBottom } = useChatAutoScroll<HTMLDivElement, HTMLDivElement>();
 
   const remainingQuestions = Math.max(0, caseItem.maxQuestions - progress.questionsUsed);
   const nextClue = getNextClueInfo(caseItem, progress.unlockedClues);
-
-  useEffect(() => {
-    feedEndRef.current?.scrollIntoView({ behavior: 'smooth', block: 'end' });
-  }, [progress.feed.length, isThinking, pendingQuestion]);
 
   // Subtle wall-clock tick when 3 or fewer questions remain
   useEffect(() => {
@@ -168,22 +363,37 @@ export const ActiveCaseScreen: React.FC<ActiveCaseScreenProps> = ({
     setInputTab(next);
   };
 
-  const handleAskQuestion = async (rawText?: string) => {
+  const handleAskQuestion = (rawText?: string) => {
     const q = (rawText ?? questionText).trim();
     if (!q || isThinking || remainingQuestions <= 0) return;
 
+    const caseRef = caseItem;
+    const aiMode = state.aiMode;
+    // sendQuestion is synchronous-guarded: a double tap / double submit is ignored
+    const started = sendQuestion({
+      caseId: caseRef.id,
+      question: q,
+      run: (clientMsgId) => askInterrogator(caseRef, q, aiMode, { clientMsgId }),
+      fallback: () => evaluateQuestionOffline(caseRef, q),
+      onSettled: (response, p) => {
+        if (mountedRef.current) soundEngine.playTypewriterTick();
+        onRecordQuestionRef.current(caseRef.id, q, response.verdict, response.hint, response.source, {
+          id: questionFeedId(p.clientMsgId),
+          createdAt: p.startedAt,
+          serverId: response.id,
+          serverTime: response.serverTime,
+        });
+      },
+    });
+    if (!started) return;
+
     soundEngine.playClick();
     setSendLaunching(true);
-    window.setTimeout(() => setSendLaunching(false), 260);
+    window.setTimeout(() => {
+      if (mountedRef.current) setSendLaunching(false);
+    }, 260);
     setQuestionText('');
-    setPendingQuestion(q);
-    setIsThinking(true);
-
-    const response = await askInterrogator(caseItem, q, state.aiMode);
-    setIsThinking(false);
-    setPendingQuestion(null);
-    soundEngine.playTypewriterTick();
-    onRecordQuestion(caseItem.id, q, response.verdict, response.hint, response.source);
+    pinToBottom();
   };
 
   const handleSubmitVerdict = async (e: React.FormEvent) => {
@@ -197,10 +407,18 @@ export const ActiveCaseScreen: React.FC<ActiveCaseScreenProps> = ({
       return;
     }
 
+    if (verdictInFlightRef.current) return;
+    verdictInFlightRef.current = true;
     soundEngine.playClick();
-    setIsThinking(true);
-    const result = await judgeFinalVerdict(caseItem, ans, state.aiMode);
-    setIsThinking(false);
+    setVerdictThinking(true);
+    pinToBottom();
+    let result: Awaited<ReturnType<typeof judgeFinalVerdict>>;
+    try {
+      result = await judgeFinalVerdict(caseItem, ans, state.aiMode);
+    } finally {
+      verdictInFlightRef.current = false;
+      if (mountedRef.current) setVerdictThinking(false);
+    }
 
     if (result.solved) {
       setAnswerText('');
@@ -430,7 +648,13 @@ export const ActiveCaseScreen: React.FC<ActiveCaseScreenProps> = ({
       </section>
 
       {/* LIVELY ANIMATED CHAT FEED (padding 12px 16px, 14px vertical gap) */}
-      <div className="flex-1 overflow-y-auto noir-scroll px-4 py-3 space-y-[14px]">
+      <MotionConfig reducedMotion="user">
+      <div
+        ref={scrollerRef}
+        className="flex-1 min-h-0 overflow-y-auto overscroll-contain noir-scroll px-4 py-3"
+        style={{ overflowAnchor: 'none' }}
+      >
+       <div ref={contentRef} className="space-y-[14px]">
         {/* Empty Starter State: Suggested Starter Questions STRICTLY on Stage 1 ONLY */}
         {progress.feed.length === 0 && !pendingQuestion && (
           <div className="rounded-[20px] bg-[#151D2E]/85 border border-[#263450] p-4 space-y-3">
@@ -473,131 +697,8 @@ export const ActiveCaseScreen: React.FC<ActiveCaseScreenProps> = ({
           </div>
         )}
 
-        {/* Chat Feed Entries */}
-        {progress.feed.map((item) => {
-          if (item.kind === 'clue') {
-            return (
-              <motion.div
-                key={item.id}
-                initial={{ opacity: 0, rotateX: -72, y: 12 }}
-                animate={{ opacity: 1, rotateX: 0, y: 0 }}
-                transition={{ type: 'spring', stiffness: 320, damping: 24 }}
-                style={{ transformPerspective: 800 }}
-                className="rounded-[20px] bg-[#221D14] border-2 border-[#F59E0B]/65 p-4 space-y-1.5 shadow-[0_8px_20px_rgba(4,7,15,0.45)]"
-              >
-                <div className="flex items-center gap-1.5 text-xs font-black text-[#FBBF24]">
-                  <HeroMagnifierIcon size={16} />
-                  <span>مدرک و سرنخ {toPersianDigits(item.clueIndex)}</span>
-                </div>
-                <p className="text-[13px] leading-[1.8] text-[#F8FAFC] break-words [overflow-wrap:anywhere]">
-                  {item.text}
-                </p>
-              </motion.div>
-            );
-          }
-
-          if (item.kind === 'wrong_answer') {
-            return (
-              <motion.div
-                key={item.id}
-                initial={{ opacity: 0, y: 14 }}
-                animate={{ opacity: 1, y: 0 }}
-                transition={{ type: 'spring', stiffness: 340, damping: 24 }}
-                className="space-y-2.5"
-              >
-                <div className="flex justify-start">
-                  <div className="max-w-[84%] rounded-[20px] rounded-tr-[4px] bg-[#163138] border border-[#14B8A6]/50 px-4 py-2.5 text-xs text-[#F8FAFC] break-words [overflow-wrap:anywhere]">
-                    <div className="text-[10px] font-black text-[#2DD4BF] mb-1">حدس نهایی تو</div>
-                    <p className="leading-[1.8]">{item.attempt}</p>
-                  </div>
-                </div>
-                <div className="flex justify-end">
-                  <motion.div
-                    initial={{ opacity: 0, x: -18, scale: 0.92 }}
-                    animate={{ opacity: 1, x: 0, scale: 1 }}
-                    transition={{ type: 'spring', stiffness: 420, damping: 24 }}
-                    className="max-w-[86%] rounded-[20px] rounded-tl-[4px] bg-[#28151D] border border-[#F43F5E]/65 px-4 py-3 space-y-1.5 shadow-[0_6px_16px_rgba(4,7,15,0.45)] break-words [overflow-wrap:anywhere]"
-                  >
-                    <div className="flex items-center justify-between gap-2">
-                      <span className="inline-flex items-center gap-1 text-[11px] font-black text-[#FB7185]">
-                        <FocusBulbIcon size={15} active={false} cracking />
-                        ۱ لامپ تمرکز سوخت
-                      </span>
-                      <span className="text-[10px] font-bold text-[#94A3B8] tabular-nums shrink-0">
-                        باقی‌مانده: {toPersianDigits(item.remainingHearts)}
-                      </span>
-                    </div>
-                    <p className="text-xs leading-[1.8] text-[#F8FAFC]">{item.feedback}</p>
-                  </motion.div>
-                </div>
-              </motion.div>
-            );
-          }
-
-          // Standard Q&A Turn
-          const vMeta = VERDICT_META[item.verdict];
-          return (
-            <div key={item.id} className="space-y-2.5">
-              {/* Player Question Bubble */}
-              <motion.div
-                initial={{ opacity: 0, y: 26, scale: 0.92 }}
-                animate={{ opacity: 1, y: 0, scale: 1 }}
-                transition={{ type: 'spring', stiffness: 380, damping: 24 }}
-                className="flex justify-start"
-              >
-                <div className="max-w-[84%] rounded-[20px] rounded-tr-[4px] bg-[#1E2942] border border-[#314369] px-4 py-2.5 text-[13px] leading-[1.8] text-[#F8FAFC] break-words [overflow-wrap:anywhere] shadow-[0_4px_12px_rgba(4,7,15,0.35)]">
-                  {item.question}
-                </div>
-              </motion.div>
-
-              {/* AI Investigator 3D-Lipped Verdict Badge + Counter + 1-line Investigator Note */}
-              <div className="flex justify-end">
-                <div className="max-w-[86%] flex flex-col items-end gap-1.5">
-                  <motion.div
-                    initial={{ opacity: 0, x: -20, scale: 0.8 }}
-                    animate={{ opacity: 1, x: 0, scale: 1 }}
-                    transition={{ type: 'spring', stiffness: 460, damping: 22 }}
-                    className="flex items-center gap-2"
-                  >
-                    <span className="text-[10px] font-bold text-[#94A3B8] tabular-nums whitespace-nowrap">
-                      سؤال {toPersianDigits(item.questionNumber)} از{' '}
-                      {toPersianDigits(item.maxQuestions)}
-                    </span>
-                    <span
-                      className={`px-4 py-1.5 rounded-full text-xs font-black tracking-tight whitespace-nowrap leading-none ${vMeta.badgeClass}`}
-                    >
-                      {vMeta.label}
-                    </span>
-                  </motion.div>
-                  {item.hint && (
-                    <motion.div
-                      initial={{ opacity: 0, y: 6 }}
-                      animate={{ opacity: 1, y: 0 }}
-                      transition={{ delay: 0.08, duration: 0.2 }}
-                      className="rounded-[16px] rounded-tl-[4px] bg-[#151D2E] border border-[#263450] px-3.5 py-2.5 text-[11.5px] leading-[1.8] text-[#94A3B8] text-right break-words [overflow-wrap:anywhere]"
-                    >
-                      {item.hint}
-                    </motion.div>
-                  )}
-                </div>
-              </div>
-            </div>
-          );
-        })}
-
-        {/* Optimistic Launched Question Bubble while AI Thinks */}
-        {pendingQuestion && (
-          <motion.div
-            initial={{ opacity: 0, y: 38, scale: 0.88 }}
-            animate={{ opacity: 1, y: 0, scale: 1 }}
-            transition={{ type: 'spring', stiffness: 420, damping: 24 }}
-            className="flex justify-start"
-          >
-            <div className="max-w-[82%] rounded-[20px] rounded-tr-[4px] bg-[#1E2942] border border-[#F59E0B]/55 px-4 py-2.5 text-[13px] leading-6 text-[#F8FAFC]">
-              {pendingQuestion}
-            </div>
-          </motion.div>
-        )}
+        {/* Chat Feed Entries (memoized: typing in the console does not re-render the feed) */}
+        <ChatFeedList feed={progress.feed} pending={pendingQuestion} />
 
         {/* Smooth 3-Dot Investigative Wave Indicator */}
         {isThinking && (
@@ -649,8 +750,9 @@ export const ActiveCaseScreen: React.FC<ActiveCaseScreenProps> = ({
           </div>
         )}
 
-        <div ref={feedEndRef} />
+       </div>
       </div>
+      </MotionConfig>
 
       {/* UNIFIED FLOATING BOTTOM COMMAND CONSOLE (bg #151D2E, top corners 26px radius, padding 12px 16px 18px) */}
       <div className="shrink-0 bg-[#151D2E] rounded-t-[26px] border-t border-[#2A3A59] px-4 pt-3 pb-[18px] shadow-[0_-12px_28px_rgba(3,6,14,0.72)] space-y-3">
@@ -729,7 +831,9 @@ export const ActiveCaseScreen: React.FC<ActiveCaseScreenProps> = ({
                     type="text"
                     value={questionText}
                     onChange={(e) => setQuestionText(e.target.value)}
-                    disabled={isThinking}
+                    readOnly={isThinking}
+                    aria-busy={isThinking}
+                    enterKeyHint="send"
                     placeholder="سؤال بله یا خیر خودت رو بنویس..."
                     aria-label="سؤال بله یا خیر"
                     className="flex-1 h-[52px] rounded-[18px] bg-[#1D273D] border border-[#2C3E5E] focus:border-[#F59E0B] focus:outline-none px-4 text-[13px] text-[#F8FAFC] placeholder:text-[#94A3B8]/70"
@@ -777,7 +881,8 @@ export const ActiveCaseScreen: React.FC<ActiveCaseScreenProps> = ({
               <textarea
                 value={answerText}
                 onChange={(e) => setAnswerText(e.target.value)}
-                disabled={isThinking}
+                readOnly={isThinking}
+                aria-busy={isThinking}
                 placeholder="اصل ماجرا چی بوده؟ خلاصه توضیح بده..."
                 aria-label="پاسخ نهایی پرونده"
                 className="w-full h-[74px] resize-none rounded-[18px] bg-[#1D273D] border border-[#2C3E5E] focus:border-[#14B8A6] focus:outline-none px-4 py-3 text-[13px] leading-5 text-[#F8FAFC] placeholder:text-[#94A3B8]/70"

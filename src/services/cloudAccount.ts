@@ -335,30 +335,81 @@ export async function completeSignIn(session: Session): Promise<AccountAuthResul
   }
 }
 
+/**
+ * Background sync bookkeeping: the debounced effect in App fires on every gameplay change,
+ * but most changes (e.g. a heart timer tick, lastActiveAt) do not change the saved snapshot.
+ * Identical snapshots are not uploaded again, and concurrent calls share one request
+ * (the newest state is uploaded once the in-flight request finishes).
+ */
+let lastUploaded: { userId: string; fingerprint: string } | null = null;
+let inFlight: Promise<CloudSyncResult> | null = null;
+let queued: { session: CloudAccountSession; state: PlayerState } | null = null;
+
+export function cloudSnapshotFingerprint(state: PlayerState): string {
+  const { updatedAt: _ignored, ...rest } = buildCloudSaveSnapshot(state, 0);
+  return JSON.stringify(rest);
+}
+
+/** test helper */
+export function __resetCloudSyncDedupeForTests(): void {
+  lastUploaded = null;
+  inFlight = null;
+  queued = null;
+}
+
 export async function syncCloudProgress(
   session: CloudAccountSession,
-  state: PlayerState
+  state: PlayerState,
+  options: { force?: boolean } = {}
 ): Promise<CloudSyncResult> {
   const sb = getSupabase();
   if (!sb) return { ok: false, error: NOT_CONFIGURED_FA };
-  const now = Date.now();
-  const snapshot = buildCloudSaveSnapshot(state, now);
-  const starsTotal = Object.values(snapshot.stars).reduce((a, b) => a + (Number(b) || 0), 0);
+
+  const fingerprint = cloudSnapshotFingerprint(state);
+  if (
+    !options.force &&
+    lastUploaded &&
+    lastUploaded.userId === session.userId &&
+    lastUploaded.fingerprint === fingerprint
+  ) {
+    return { ok: true, syncedAt: session.lastSyncedAt, mode: 'cloud' };
+  }
+  if (inFlight) {
+    queued = { session, state };
+    return inFlight;
+  }
+
+  const run = async (): Promise<CloudSyncResult> => {
+    const now = Date.now();
+    const snapshot = buildCloudSaveSnapshot(state, now);
+    const starsTotal = Object.values(snapshot.stars).reduce((a, b) => a + (Number(b) || 0), 0);
+    try {
+      const { error } = await sb.from('game_saves').upsert({
+        user_id: session.userId,
+        save_data: snapshot,
+        coins: snapshot.coins,
+        level: snapshot.level,
+        stars_total: starsTotal,
+        solved_count: snapshot.solvedStages.length,
+        updated_at: new Date(now).toISOString(),
+      });
+      if (error) return { ok: false, error: 'همگام‌سازی ابری انجام نشد؛ کمی بعد دوباره تلاش کن.' };
+      lastUploaded = { userId: session.userId, fingerprint };
+      saveAccountSession({ ...session, lastSyncedAt: now });
+      return { ok: true, syncedAt: now, mode: 'cloud' };
+    } catch {
+      return { ok: false, error: 'اتصال اینترنت برای همگام‌سازی ابری در دسترس نیست.' };
+    }
+  };
+
+  inFlight = run();
   try {
-    const { error } = await sb.from('game_saves').upsert({
-      user_id: session.userId,
-      save_data: snapshot,
-      coins: snapshot.coins,
-      level: snapshot.level,
-      stars_total: starsTotal,
-      solved_count: snapshot.solvedStages.length,
-      updated_at: new Date(now).toISOString(),
-    });
-    if (error) return { ok: false, error: 'همگام‌سازی ابری انجام نشد؛ کمی بعد دوباره تلاش کن.' };
-    saveAccountSession({ ...session, lastSyncedAt: now });
-    return { ok: true, syncedAt: now, mode: 'cloud' };
-  } catch {
-    return { ok: false, error: 'اتصال اینترنت برای همگام‌سازی ابری در دسترس نیست.' };
+    return await inFlight;
+  } finally {
+    inFlight = null;
+    const next = queued;
+    queued = null;
+    if (next) syncCloudProgress(next.session, next.state).catch(() => {});
   }
 }
 

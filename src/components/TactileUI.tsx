@@ -118,6 +118,8 @@ interface TopHudProps {
   onOpenProfileModal: () => void;
   onGoToShop: () => void;
   onTapFocusPill?: () => void;
+  /** optional notification bell, overlaid on the avatar corner (takes no layout space) */
+  inboxSlot?: React.ReactNode;
 }
 
 export const TopHud: React.FC<TopHudProps> = ({
@@ -126,6 +128,7 @@ export const TopHud: React.FC<TopHudProps> = ({
   onOpenProfileModal,
   onGoToShop,
   onTapFocusPill,
+  inboxSlot,
 }) => {
   const rank = getDetectiveRank(state.xp);
   const ringRadius = 21;
@@ -133,7 +136,7 @@ export const TopHud: React.FC<TopHudProps> = ({
   const ringOffset = ringCircumference - (rank.progressPercent / 100) * ringCircumference;
 
   return (
-    <header className="shrink-0 h-[64px] px-4 flex items-center justify-between gap-2 border-b border-[#263450]/45 bg-[#0B101B]/85 backdrop-blur-md z-20">
+    <header className="relative shrink-0 h-[64px] px-4 flex items-center justify-between gap-2 border-b border-[#263450]/45 bg-[#0B101B]/85 backdrop-blur-md z-20">
       {/* Right Side: Clickable Detective Profile Pill with Mint-Teal circular XP ring */}
       <motion.button
         type="button"
@@ -233,6 +236,9 @@ export const TopHud: React.FC<TopHudProps> = ({
           </span>
         </motion.button>
       </div>
+
+      {/* Notification bell: a small chip on the avatar's corner, so the HUD layout keeps its exact widths */}
+      {inboxSlot && <div className="absolute top-[33px] right-[44px] z-10">{inboxSlot}</div>}
     </header>
   );
 };

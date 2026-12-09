@@ -178,6 +178,29 @@ export function applyRemoteContentPayload(
   };
 }
 
+const MANIFEST_ETAG_STORAGE_KEY = 'zavieh_penhan_manifest_etag_v1';
+
+function readManifestEtag(url: string): string | null {
+  try {
+    const raw = typeof window !== 'undefined' ? window.localStorage.getItem(MANIFEST_ETAG_STORAGE_KEY) : null;
+    if (!raw) return null;
+    const parsed = JSON.parse(raw) as { url?: string; etag?: string };
+    return parsed.url === url && typeof parsed.etag === 'string' ? parsed.etag : null;
+  } catch {
+    return null;
+  }
+}
+
+function writeManifestEtag(url: string, etag: string): void {
+  try {
+    if (typeof window !== 'undefined') {
+      window.localStorage.setItem(MANIFEST_ETAG_STORAGE_KEY, JSON.stringify({ url, etag }));
+    }
+  } catch {
+    // ignore storage errors
+  }
+}
+
 /**
  * Silent Background Content Check:
  * Runs on app launch with a strict 4-second timeout.
@@ -207,14 +230,18 @@ export async function checkRemoteContentUpdate(
   const timeoutId = setTimeout(() => controller.abort(), CLOUD_CONFIG.CONTENT_CHECK_TIMEOUT_MS);
 
   try {
+    // Conditional request: the Worker answers 304 (no body) while the manifest is unchanged.
+    const knownEtag = currentStore.version > 1 ? readManifestEtag(url) : null;
     const response = await fetcher(url, {
       method: 'GET',
-      headers: { Accept: 'application/json' },
+      headers: knownEtag
+        ? { Accept: 'application/json', 'If-None-Match': knownEtag }
+        : { Accept: 'application/json' },
       signal: controller.signal,
     });
-    clearTimeout(timeoutId);
 
     if (!response.ok) {
+      clearTimeout(timeoutId);
       return {
         updated: false,
         store: currentStore,
@@ -223,11 +250,14 @@ export async function checkRemoteContentUpdate(
       };
     }
 
-    const payload = (await response.json()) as RemoteContentPayload;
+    const payload = (await response.json()) as RemoteContentPayload; // body read is inside the timeout
+    clearTimeout(timeoutId);
     const { nextStore, addedCount, didUpdate } = applyRemoteContentPayload(currentStore, payload);
     if (didUpdate) {
       saveDownloadedContent(nextStore);
     }
+    const etag = response.headers?.get?.('ETag') ?? null;
+    if (etag && nextStore.version >= (Number(payload?.version) || 0)) writeManifestEtag(url, etag);
 
     return {
       updated: didUpdate,

@@ -77,7 +77,20 @@ import { BottomNav } from './components/BottomNav';
 import { HomeTab } from './components/HomeTab';
 import { StagesTab } from './components/StagesTab';
 import { ShopTab } from './components/ShopTab';
-import { ActiveCaseScreen, type CaseSolveSummary } from './components/ActiveCaseScreen';
+import {
+  ActiveCaseScreen,
+  type CaseSolveSummary,
+  type RecordQuestionMeta,
+} from './components/ActiveCaseScreen';
+import { appendQuestionTurn, makeFeedId } from './logic/chatFeed';
+import {
+  markInboxRead,
+  unreadCount,
+  useInboxState,
+  useInboxSync,
+  type InboxNotification,
+} from './services/notificationInbox';
+import { InboxBell, InboxPanel, InboxPreview } from './components/NotificationInbox';
 import { LuckyWheelModal, type WheelSpinMode } from './components/LuckyWheelModal';
 import { AccountModal } from './components/AccountModal';
 import { SaveRewardHintBanner } from './components/SaveRewardHintBanner';
@@ -905,7 +918,7 @@ export default function App() {
   const handleSyncCloudNow = async () => {
     if (!accountSession || cloudSyncing) return;
     setCloudSyncing(true);
-    const res = await syncCloudProgress(accountSession, state);
+    const res = await syncCloudProgress(accountSession, state, { force: true });
     setCloudSyncing(false);
 
     if (res.ok) {
@@ -924,6 +937,54 @@ export default function App() {
     showToastMessage('از حساب کاربری خارج شدی؛ پیشرفت محلی تو همچنان محفوظ است.');
   };
 
+  /* ==================== NOTIFICATION INBOX ==================== */
+
+  const inboxState = useInboxState();
+  const inboxUnread = unreadCount(inboxState);
+  const [inboxOpen, setInboxOpen] = useState(false);
+  const [inboxPreview, setInboxPreview] = useState<InboxNotification | null>(null);
+  const inboxUserId = accountSession?.userId ?? null;
+  const [pendingCoinClaim, setPendingCoinClaim] = useState(false);
+
+  const handleFreshNotifications = useCallback(
+    (fresh: InboxNotification[]) => {
+      const newest = [...fresh].sort((a, b) => Date.parse(b.createdAt) - Date.parse(a.createdAt))[0];
+      if (newest) setInboxPreview(newest);
+      // a server coin grant arrived while playing: collect it (outside a case, see effect below)
+      if (accountSession && fresh.some((n) => n.kind === 'coin')) setPendingCoinClaim(true);
+    },
+    [accountSession]
+  );
+
+  useInboxSync(inboxUserId, !showIntro, handleFreshNotifications);
+
+  useEffect(() => {
+    if (openCaseId !== null || !pendingCoinClaim || !accountSession) return;
+    setPendingCoinClaim(false);
+    collectServerRewards('background').catch(() => {});
+  }, [openCaseId, accountSession, pendingCoinClaim, collectServerRewards]);
+
+  const openInbox = useCallback(() => {
+    setInboxPreview(null);
+    setInboxOpen(true);
+  }, []);
+  const dismissInboxPreview = useCallback(() => setInboxPreview(null), []);
+  const closeInbox = useCallback(() => {
+    setInboxOpen(false);
+    markInboxRead('all', inboxUserId);
+  }, [inboxUserId]);
+  const markAllInboxRead = useCallback(() => markInboxRead('all', inboxUserId), [inboxUserId]);
+  const handleInboxItemTap = useCallback(
+    (item: InboxNotification) => {
+      markInboxRead([item.id], inboxUserId);
+      if (item.kind === 'case') {
+        setInboxOpen(false);
+        handleSelectTab('stages');
+      }
+    },
+    [inboxUserId, handleSelectTab]
+  );
+
   /* ==================== CASE GAMEPLAY HANDLERS ==================== */
 
   const handleRecordQuestion = (
@@ -931,37 +992,27 @@ export default function App() {
     question: string,
     verdict: VerdictType,
     hint: string | undefined,
-    source: 'gemini' | 'offline'
+    source: 'gemini' | 'offline',
+    meta?: RecordQuestionMeta
   ) => {
     const caseObj = allCases.find((c) => c.id === caseId);
     if (!caseObj) return;
 
     setState((prev) => {
       const current = prev.cases[caseId] ?? createInitialCaseProgress(caseId);
-      const nextCount = Math.min(caseObj.maxQuestions, current.questionsUsed + 1);
+      // idempotent: the same message id is never recorded (or counted) twice
+      const next = appendQuestionTurn(current, caseObj.maxQuestions, {
+        question,
+        verdict,
+        hint,
+        source,
+        ...meta,
+      });
+      if (next === current) return prev;
       return {
         ...prev,
         activeCaseId: caseId,
-        cases: {
-          ...prev.cases,
-          [caseId]: {
-            ...current,
-            questionsUsed: nextCount,
-            feed: [
-              ...current.feed,
-              {
-                id: `qa-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
-                kind: 'qa',
-                question,
-                verdict,
-                hint,
-                questionNumber: nextCount,
-                maxQuestions: caseObj.maxQuestions,
-                source,
-              },
-            ],
-          },
-        },
+        cases: { ...prev.cases, [caseId]: next },
       };
     });
   };
@@ -992,7 +1043,7 @@ export default function App() {
             feed: [
               ...current.feed,
               {
-                id: `clue-${caseId}-${clueIndex}-${Date.now()}`,
+                id: `clue-${caseId}-${clueIndex}-${makeFeedId('clue').slice(5)}`,
                 kind: 'clue',
                 clueIndex,
                 text,
@@ -1024,11 +1075,12 @@ export default function App() {
             feed: [
               ...current.feed,
               {
-                id: `wrong-${Date.now()}`,
+                id: makeFeedId('wrong'),
                 kind: 'wrong_answer',
                 attempt,
                 feedback,
                 remainingHearts: nextHearts,
+                createdAt: Date.now(),
               },
             ],
           },
@@ -1370,6 +1422,22 @@ export default function App() {
                     setProfileModalOpen(true);
                   }
                 }}
+                inboxSlot={<InboxBell unread={inboxUnread} onOpen={openInbox} />}
+              />
+
+              {/* Notification preview (compact, auto-hides) + full inbox panel */}
+              <InboxPreview
+                item={inboxOpen ? null : inboxPreview}
+                onOpen={openInbox}
+                onDismiss={dismissInboxPreview}
+              />
+              <InboxPanel
+                open={inboxOpen}
+                items={inboxState.items}
+                unread={inboxUnread}
+                onClose={closeInbox}
+                onMarkAllRead={markAllInboxRead}
+                onItemTap={handleInboxItemTap}
               />
 
               {/* SMOOTH DIRECTIONAL SLIDE TAB TRANSITION */}
