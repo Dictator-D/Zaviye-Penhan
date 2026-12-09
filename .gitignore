@@ -13,3 +13,8 @@ android/keystore.properties
 *.keystore
 android/app/release/
 tsconfig.tsbuildinfo
+
+*.keystore
+*.jks
+*.enc
+keystore.properties

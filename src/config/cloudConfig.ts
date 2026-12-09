@@ -13,7 +13,7 @@ export const CLOUD_API_BASE_URL = 'https://zaviye-penhan-api.hh09981960321.worke
  */
 export const SUPABASE_CONFIG = {
   URL: 'https://upfacxrhhpjevcreuwft.supabase.co',
-  ANON_KEY: '***REMOVED***',
+  ANON_KEY: ((import.meta as any).env?.VITE_SUPABASE_ANON_KEY as string) || '',
 } as const;
 
 export const CLOUD_CONFIG = {
