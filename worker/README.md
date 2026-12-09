@@ -12,12 +12,18 @@ Live URL: https://zaviye-penhan-api.hh09981960321.workers.dev
 | `/api/app/config` | GET / PUT | force-update / update-available gate (`ETag`/`304`; PUT needs `X-Admin-Token`) — see `docs/force-update.md` |
 | `/api/admin/notify` | POST | create a notification (header `X-Admin-Token`) — see `docs/notifications.md` |
 | `/api/content/manifest` | PUT | publish new stages (header `X-Admin-Token`) |
+| `/api/rewards/config` | GET | gift-code / Telegram-reward config for the app — see `docs/rewards.md` |
+| `/api/rewards/redeem`, `/api/rewards/telegram/start`, `/api/rewards/telegram/claim` | POST | player rewards (Supabase JWT + `X-ZP-Ts` + `X-ZP-Nonce`, per-IP/per-user limits) |
+| `/api/purchases/verify` | POST | Myket receipt RSA check → ledger credit (unique purchase token) |
+| `/api/telegram/webhook` | POST | Telegram bot webhook (secret_token derived from `TELEGRAM_BOT_TOKEN`) |
+| `/api/admin/gift-codes`, `/api/admin/telegram/setup` | POST | admin (`X-Admin-Token`) |
 | `/api/auth/register`, `/api/auth/login` | POST | mobile + password accounts (PBKDF2-SHA256, 100k iterations, random salt, lockout after 8 failures) |
 | `/api/cloud/sync` | POST | save progress (Bearer token) |
 | `/api/cloud/save` | GET | read progress (Bearer token) |
 
-Bindings: D1 `zaviye-penhan-db` (tables in `schema.sql`: `users`, `ai_replies`), KV `zaviye-penhan-content`, rate limiters.
-Secrets (Cloudflare, never in git): `GEMINI_API_KEY`, `TOKEN_SECRET`, `ADMIN_TOKEN`, `SUPABASE_ANON_KEY`.
+Bindings: D1 `zaviye-penhan-db` (tables in `schema.sql`: `users`, `ai_replies`, `req_nonces`), KV `zaviye-penhan-content`, rate limiters.
+Secrets (Cloudflare, never in git): `GEMINI_API_KEY`, `TOKEN_SECRET`, `ADMIN_TOKEN`, `SUPABASE_ANON_KEY`,
+`SUPABASE_PUBLISHABLE_KEY`, `MYKET_RSA_PUBLIC_KEY` (set 2026-12-09), `TELEGRAM_BOT_TOKEN` (not set yet = channel reward off).
 
 ## Publishing a new stage / Season 2 without a Myket update
 

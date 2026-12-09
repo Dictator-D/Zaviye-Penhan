@@ -12,6 +12,10 @@ import { getSupabase, isSupabaseConfigured } from './supabaseClient';
 import { getNativeDeviceId } from '../native/androidBridges';
 import { getDetectiveRank, toPersianDigits } from '../logic/gameRules';
 import type { CaseProgress, DailyChestState, PlayerState } from '../types/game';
+import { flushCoinSpends, flushPurchaseReceipts } from './rewardsApi';
+
+/** Anti-cheat schema marker: saves with acv >= 1 are clamped server-side to the coin ceiling. */
+export const CLOUD_SAVE_ACV = 1;
 
 export const ACCOUNT_LINK_BONUS_COINS = 100;
 export const REFERRAL_BONUS_COINS = 80;
@@ -40,6 +44,8 @@ export interface CloudSaveSnapshot {
   dailyChest: DailyChestState;
   accountLinkBonusClaimed: boolean;
   updatedAt: number;
+  /** anti-cheat schema version (v1.3.0+); absent in v1.2.0 saves */
+  acv?: number;
 }
 
 export type AccountAuthResult =
@@ -59,6 +65,9 @@ export type CloudSyncResult =
       ok: true;
       syncedAt: number;
       mode: 'cloud';
+      /** coins in the uploaded snapshot and what the server stored (lower = clamped) */
+      uploadedCoins?: number;
+      serverCoins?: number;
     }
   | {
       ok: false;
@@ -162,6 +171,7 @@ export function buildCloudSaveSnapshot(
     dailyChest: state.dailyChest,
     accountLinkBonusClaimed: state.accountLinkBonusClaimed,
     updatedAt: nowMs,
+    acv: CLOUD_SAVE_ACV,
   };
 }
 
@@ -380,23 +390,39 @@ export async function syncCloudProgress(
   }
 
   const run = async (): Promise<CloudSyncResult> => {
+    // Server ledger first: verified purchases and reported spends keep the save ceiling honest.
+    // While a Myket receipt is still unverified the save waits (it would be clamped otherwise).
+    try {
+      const pending = await flushPurchaseReceipts();
+      await flushCoinSpends();
+      if (pending > 0) return { ok: false, error: 'خرید اخیرت هنوز با سرور تأیید نشده؛ همگام‌سازی کمی بعد انجام می‌شود.' };
+    } catch {
+      // ignore: the save itself is still attempted
+    }
     const now = Date.now();
     const snapshot = buildCloudSaveSnapshot(state, now);
     const starsTotal = Object.values(snapshot.stars).reduce((a, b) => a + (Number(b) || 0), 0);
     try {
-      const { error } = await sb.from('game_saves').upsert({
-        user_id: session.userId,
-        save_data: snapshot,
-        coins: snapshot.coins,
-        level: snapshot.level,
-        stars_total: starsTotal,
-        solved_count: snapshot.solvedStages.length,
-        updated_at: new Date(now).toISOString(),
-      });
+      const { data, error } = await sb
+        .from('game_saves')
+        .upsert({
+          user_id: session.userId,
+          save_data: snapshot,
+          coins: snapshot.coins,
+          level: snapshot.level,
+          stars_total: starsTotal,
+          solved_count: snapshot.solvedStages.length,
+          updated_at: new Date(now).toISOString(),
+        })
+        .select('coins')
+        .maybeSingle();
       if (error) return { ok: false, error: 'همگام‌سازی ابری انجام نشد؛ کمی بعد دوباره تلاش کن.' };
+      const serverCoins = typeof (data as { coins?: unknown } | null)?.coins === 'number'
+        ? (data as { coins: number }).coins
+        : snapshot.coins;
       lastUploaded = { userId: session.userId, fingerprint };
       saveAccountSession({ ...session, lastSyncedAt: now });
-      return { ok: true, syncedAt: now, mode: 'cloud' };
+      return { ok: true, syncedAt: now, mode: 'cloud', uploadedCoins: snapshot.coins, serverCoins };
     } catch {
       return { ok: false, error: 'اتصال اینترنت برای همگام‌سازی ابری در دسترس نیست.' };
     }

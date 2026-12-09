@@ -62,6 +62,24 @@ import {
   type AccountAuthResult,
   type CloudAccountSession,
 } from './services/cloudAccount';
+import {
+  adQuotaAllows,
+  cachedRewardConfig,
+  claimTelegramReward,
+  clearSpendQueue,
+  fetchRewardConfig,
+  fetchTelegramRewarded,
+  flushPurchaseReceipts,
+  queuePurchaseReceipt,
+  recordCoinSpend,
+  redeemGiftCode,
+  reportAdReward,
+  startTelegramLink,
+  type RewardConfig,
+} from './services/rewardsApi';
+import { adoptServerClamp, classifyRedeemCode, isSafeTelegramUrl } from './logic/rewards';
+import { RewardsCard } from './components/RewardsCard';
+import { openStorePage } from './native/androidBridges';
 import type {
   AiMode,
   AudioSettings,
@@ -173,6 +191,8 @@ export default function App() {
     loadAccountSession()
   );
   const [accountModalMode, setAccountModalMode] = useState<'register' | 'login' | null>(null);
+  const [rewardConfig, setRewardConfig] = useState<RewardConfig>(() => cachedRewardConfig());
+  const [telegramClaimed, setTelegramClaimed] = useState(false);
   const [cloudSyncing, setCloudSyncing] = useState(false);
   const [toast, setToast] = useState<{
     message: string;
@@ -283,11 +303,38 @@ export default function App() {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [accountSession?.userId]);
 
+  /** The server clamped a tampered / impossible balance: apply the same cut locally (never negative). */
+  const applyServerClamp = useCallback((uploaded?: number, server?: number) => {
+    if (typeof uploaded !== 'number' || typeof server !== 'number' || server >= uploaded) return;
+    setState((prev) => ({ ...prev, coins: adoptServerClamp(prev.coins, uploaded, server) }));
+  }, []);
+
+  // v1.3.0: reward config (Telegram channel card on/off) + pending Myket receipts
+  useEffect(() => {
+    fetchRewardConfig().then(setRewardConfig).catch(() => {});
+  }, []);
+  useEffect(() => {
+    if (!accountSession) return;
+    flushPurchaseReceipts().catch(() => {});
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [accountSession?.userId]);
+  useEffect(() => {
+    if (!accountSession || !rewardConfig.telegram.enabled) return;
+    fetchTelegramRewarded().then((done) => {
+      if (done) setTelegramClaimed(true);
+    });
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [accountSession?.userId, rewardConfig.telegram.enabled]);
+
   // Background debounced cloud sync whenever a player is signed in
   useEffect(() => {
     if (!accountSession) return;
     const t = window.setTimeout(() => {
-      syncCloudProgress(accountSession, state).catch(() => {});
+      syncCloudProgress(accountSession, state)
+        .then((res) => {
+          if (res.ok) applyServerClamp(res.uploadedCoins, res.serverCoins);
+        })
+        .catch(() => {});
     }, 1200);
     return () => clearTimeout(t);
   }, [
@@ -620,9 +667,24 @@ export default function App() {
             title: 'شارژ کامل ۵ لامپ تمرکز',
           };
 
+    const coinBearing = kind === 'daily_ad' || kind === 'double_chest';
+    if (accountSession && coinBearing) {
+      setAdLoadingPlacement(placement);
+      const allowed = await adQuotaAllows(placement);
+      if (!allowed) {
+        setAdLoadingPlacement(null);
+        soundEngine.playWrongBuzz();
+        showToastMessage('سقف ویدیوهای جایزه‌دار امروز پر شده؛ فردا دوباره سر بزن.');
+        return;
+      }
+    }
+
     setAdLoadingPlacement(placement);
     const outcome = await requestRewardedAd(placement, { simulateFailure: simulateAdFailure });
     setAdLoadingPlacement(null);
+    if (accountSession && coinBearing && outcome.action === 'completed_native') {
+      reportAdReward(placement, cfg.rewardCoins).catch(() => {});
+    }
 
     if (outcome.action === 'failed') {
       soundEngine.playWrongBuzz();
@@ -683,6 +745,7 @@ export default function App() {
         showToastMessage(`سکه کافی نداری! برای چرخش فوری به ۱۵۰ سکه نیاز است.`);
         return false;
       }
+      noteSpend(LUCKY_WHEEL_INSTANT_SPIN_COST, 'wheel_spin');
       setState((prev) => ({
         ...prev,
         coins: Math.max(0, prev.coins - LUCKY_WHEEL_INSTANT_SPIN_COST),
@@ -765,6 +828,10 @@ export default function App() {
     code: string
   ): Promise<{ ok: boolean; message: string }> => {
     const cleaned = code.trim().toUpperCase();
+    // v1.3.0: long codes (ZP-XXXX-…) are server gift codes, even when typed into this box.
+    if (classifyRedeemCode(cleaned, VALID_GIFT_REFERRAL_CODES) === 'gift') {
+      return handleRedeemGiftCode(cleaned);
+    }
     // Static promo gift codes stay local (one use per player state).
     if (VALID_GIFT_REFERRAL_CODES[cleaned]) {
       const res = validateReferralCode(cleaned, state);
@@ -813,6 +880,64 @@ export default function App() {
     };
   };
 
+  /* ==================== v1.3.0 SERVER GIFT CODES & TELEGRAM CHANNEL REWARD ==================== */
+
+  const handleRedeemGiftCode = async (code: string): Promise<{ ok: boolean; message: string }> => {
+    if (!code.trim()) return { ok: false, message: 'لطفاً کد هدیه را وارد کن.' };
+    if (!accountSession) {
+      return { ok: false, message: 'برای ثبت کد هدیه اول از تنظیمات با حساب گوگل وارد شو.' };
+    }
+    const res = await redeemGiftCode(code);
+    if (!res.ok) return { ok: false, message: res.message };
+    // coins arrive through the one-time server claim (a retry can never pay twice)
+    await collectServerRewards('gift');
+    return {
+      ok: true,
+      message: res.duplicate
+        ? 'این کد قبلاً برای حسابت ثبت شده بود؛ سکه‌اش را گرفته‌ای.'
+        : `کد هدیه ثبت شد و ${toPersianDigits(res.reward)} سکه اضافه گردید!`,
+    };
+  };
+
+  const openTelegramUrl = (url: string) => {
+    if (!isSafeTelegramUrl(url)) return;
+    const m = url.match(/^https:\/\/t\.me\/([A-Za-z0-9_]+)(?:\?start=(zp[0-9a-f]{24}))?$/);
+    const deepLink = m ? `tg://resolve?domain=${m[1]}${m[2] ? `&start=${m[2]}` : ''}` : url;
+    openStorePage(deepLink, url).catch(() => {});
+  };
+
+  const handleJoinTelegramChannel = () => {
+    const channel = rewardConfig.telegram.channel;
+    if (!rewardConfig.telegram.enabled || !channel) return;
+    openTelegramUrl(`https://t.me/${channel}`);
+  };
+
+  const handleClaimTelegramReward = async (): Promise<{ ok: boolean; message: string }> => {
+    if (!accountSession) {
+      return { ok: false, message: 'برای گرفتن جایزه کانال اول از تنظیمات با حساب گوگل وارد شو.' };
+    }
+    const res = await claimTelegramReward();
+    if (res.ok) {
+      setTelegramClaimed(true);
+      if (res.duplicate) return { ok: true, message: 'جایزه عضویت این حساب قبلاً پرداخت شده است.' };
+      await collectServerRewards('telegram');
+      return { ok: true, message: `جایزه عضویت کانال (${toPersianDigits(res.reward)} سکه) واریز شد!` };
+    }
+    if (res.error === 'tg_already_used' || res.error === 'already_claimed') setTelegramClaimed(true);
+    if (res.error !== 'not_linked') return { ok: false, message: res.message };
+    // first time: link this Telegram account through the bot (one-time code, 20 minutes)
+    const link = await startTelegramLink();
+    if (!link.ok) {
+      if (link.error === 'already_claimed') setTelegramClaimed(true);
+      return { ok: false, message: link.message };
+    }
+    openTelegramUrl(link.botUrl);
+    return {
+      ok: true,
+      message: 'ربات تلگرام باز شد؛ آن‌جا «Start» را بزن، بعد به بازی برگرد و دوباره «دریافت جایزه» را بزن.',
+    };
+  };
+
   const handleSimulateInviteShare = () => {
     if (!accountSession?.inviteCode) {
       setAccountModalMode('register');
@@ -837,6 +962,7 @@ export default function App() {
     }
 
     const item = verdict.item;
+    noteSpend(item.coinPrice, `gear:${item.id}`);
     setState((prev) => ({
       ...prev,
       coins: Math.max(0, prev.coins - item.coinPrice),
@@ -906,6 +1032,12 @@ export default function App() {
       return;
     }
 
+    // v1.3.0: the signed receipt is verified again on the server (ledger credit, unique token).
+    if (outcome.status === 'verified' && outcome.receipt) {
+      queuePurchaseReceipt(outcome.receipt);
+      if (accountSession) flushPurchaseReceipts().catch(() => {});
+    }
+
     // Verified payment confirmation ONLY -> grant coins + Fireworks & Thank-You Modal
     setState((prev) => ({
       ...prev,
@@ -929,7 +1061,7 @@ export default function App() {
 
   /** Claims server-side rewards (account bonus, referral bonuses) exactly once and adds them. */
   const collectServerRewards = useCallback(
-    async (context: 'login' | 'referral' | 'background') => {
+    async (context: 'login' | 'referral' | 'background' | 'gift' | 'telegram') => {
       const claim = await claimServerCoinGrants();
       if (!claim) return;
       setState((prev) => ({
@@ -961,6 +1093,10 @@ export default function App() {
               sourceLabel:
                 context === 'referral'
                   ? 'جایزه کد دعوت دوستت واریز شد!'
+                  : context === 'gift'
+                  ? 'کد هدیه ثبت شد و سکه‌هایش واریز شد!'
+                  : context === 'telegram'
+                  ? 'جایزه عضویت در کانال تلگرام واریز شد!'
                   : 'جایزه دعوت دوستانت واریز شد!',
             }),
         boxKind: 'gift',
@@ -996,6 +1132,7 @@ export default function App() {
     setCloudSyncing(true);
     const res = await syncCloudProgress(accountSession, state, { force: true });
     setCloudSyncing(false);
+    if (res.ok) applyServerClamp(res.uploadedCoins, res.serverCoins);
 
     if (res.ok) {
       setAccountSession((prev) => (prev ? { ...prev, lastSyncedAt: res.syncedAt } : null));
@@ -1009,6 +1146,8 @@ export default function App() {
 
   const handleLogoutAccount = () => {
     logoutCloudAccount().catch(() => {});
+    clearSpendQueue();
+    setTelegramClaimed(false);
     setAccountSession(null);
     showToastMessage('از حساب کاربری خارج شدی؛ پیشرفت محلی تو همچنان محفوظ است.');
   };
@@ -1101,6 +1240,11 @@ export default function App() {
     });
   };
 
+  /** v1.3.0 anti-cheat: signed-in players report local coin spends to the server ledger. */
+  const noteSpend = (amount: number, reason: string) => {
+    if (accountSession && amount > 0) recordCoinSpend(amount, reason);
+  };
+
   const handleUnlockClue = (
     caseId: number,
     clueIndex: number,
@@ -1109,6 +1253,8 @@ export default function App() {
   ): boolean => {
     const canUseFreeVoucher = state.freeClueVouchers > 0;
     if (!canUseFreeVoucher && state.coins < cost) return false;
+    const alreadyUnlocked = (state.cases[caseId]?.unlockedClues ?? []).includes(clueIndex);
+    if (!canUseFreeVoucher && !alreadyUnlocked) noteSpend(cost, 'clue');
 
     setState((prev) => {
       const useVoucher = prev.freeClueVouchers > 0;
@@ -1291,6 +1437,7 @@ export default function App() {
       allCases
     );
 
+    noteSpend(cost, 'solve');
     setState((prev) => ({
       ...prev,
       coins: Math.max(0, prev.coins - cost) + rewards.coins,
@@ -1348,6 +1495,7 @@ export default function App() {
     if (!caseObj) return false;
     const check = applyHintPurchase(state, caseObj, hintId);
     if (!check.ok) return check.reason === 'already_bought';
+    noteSpend(check.charged, 'hint');
     setState((prev) => {
       const res = applyHintPurchase(prev, caseObj, hintId);
       return res.ok ? res.state : prev;
@@ -1357,6 +1505,7 @@ export default function App() {
 
   const handleRecoverHeartsWithCoins = (): boolean => {
     if (state.coins < HEART_RECOVERY_COIN_COST) return false;
+    noteSpend(HEART_RECOVERY_COIN_COST, 'focus');
     setState((prev) => ({
       ...prev,
       coins: prev.coins - HEART_RECOVERY_COIN_COST,
@@ -1618,6 +1767,17 @@ export default function App() {
                       onOpenLuckyWheel={() => setLuckyWheelOpen(true)}
                       onPurchaseGear={handlePurchaseGear}
                       onPurchaseCoinBundle={handlePurchaseCoinBundle}
+                      rewardsSlot={
+                        <RewardsCard
+                          signedIn={Boolean(accountSession)}
+                          telegram={rewardConfig.telegram}
+                          telegramClaimed={telegramClaimed}
+                          onSignIn={() => setAccountModalMode('register')}
+                          onRedeemGiftCode={handleRedeemGiftCode}
+                          onJoinChannel={handleJoinTelegramChannel}
+                          onClaimChannelReward={handleClaimTelegramReward}
+                        />
+                      }
                     />
                   )}
                 </motion.div>

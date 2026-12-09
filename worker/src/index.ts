@@ -19,6 +19,23 @@ import {
   validClientMsgId,
 } from './text';
 import { type AppVersionConfig, DEFAULT_APP_CONFIG, normaliseAppConfig } from '../../src/logic/forceUpdate';
+import {
+  BOT_TEXT,
+  MYKET_SKU_COINS,
+  botReplyFor,
+  channelChatId,
+  checkFreshHeaders,
+  constantTimeEqual,
+  deriveWebhookSecret,
+  generateGiftCode,
+  isChannelMemberStatus,
+  normaliseGiftCode,
+  parseMyketPurchase,
+  parseStartCode,
+  validBotUsername,
+  validChannelUsername,
+  verifyMyketSignature,
+} from './rewards';
 
 interface RateLimiter {
   limit(opts: { key: string }): Promise<{ success: boolean }>;
@@ -34,6 +51,10 @@ export interface Env {
   SUPABASE_ANON_KEY?: string;
   /** New sb_publishable_... key; preferred over the legacy JWT anon key (docs/key-rotation.md). */
   SUPABASE_PUBLISHABLE_KEY?: string;
+  /** Myket in-app billing RSA public key (base64 X.509) — server-side purchase signature check. */
+  MYKET_RSA_PUBLIC_KEY?: string;
+  /** Telegram bot token for the channel-join reward (unset = feature off). */
+  TELEGRAM_BOT_TOKEN?: string;
   AI_LIMITER?: RateLimiter;
   AUTH_LIMITER?: RateLimiter;
 }
@@ -60,7 +81,7 @@ const MODEL_THINKING: Record<string, Record<string, unknown> | undefined> = {
   'gemini-3-flash-preview': { thinkingLevel: 'minimal' },
 };
 const SUPABASE_URL = 'https://upfacxrhhpjevcreuwft.supabase.co';
-const API_REVISION = '2026-12-09-s6';
+const API_REVISION = '2026-12-09-rewards';
 
 const PBKDF2_ITERATIONS = 100_000; // Workers WebCrypto maximum
 const TOKEN_TTL_SEC = 60 * 60 * 24 * 180; // 180 days
@@ -79,7 +100,7 @@ const BUILT_IN_CASES: CaseLike[] = [...MYSTERY_CASES, ...SEASON_TWO_SAMPLE_CASES
 const CORS_HEADERS: Record<string, string> = {
   'Access-Control-Allow-Origin': '*',
   'Access-Control-Allow-Methods': 'GET, POST, PUT, OPTIONS',
-  'Access-Control-Allow-Headers': 'Content-Type, Authorization, X-Admin-Token, If-None-Match, X-Client-Msg-Id',
+  'Access-Control-Allow-Headers': 'Content-Type, Authorization, X-Admin-Token, If-None-Match, X-Client-Msg-Id, X-ZP-Ts, X-ZP-Nonce, Idempotency-Key',
   'Access-Control-Expose-Headers': 'ETag, X-Request-Id, X-Idempotent-Replay',
   'Access-Control-Max-Age': '86400',
 };
@@ -1074,6 +1095,324 @@ async function handleCloudGet(req: Request, env: Env): Promise<Response> {
 }
 
 /* ----------------------------------------------------------------------------
+ * v1.3.0 rewards & anti-cheat (docs/rewards.md)
+ *  - every player endpoint needs the Supabase JWT (Bearer), X-ZP-Ts + X-ZP-Nonce (replay
+ *    protection, nonces kept 30 min in D1) and passes per-IP + per-user rate limits
+ *  - rewards are granted only by SQL functions; an ambiguous failure never grants
+ * -------------------------------------------------------------------------- */
+const NONCE_TTL_MS = 30 * 60 * 1000;
+
+/** Forwards a player RPC with the player's own JWT (auth.uid() inside SQL). */
+async function supabaseUserRpc(env: Env, jwt: string, fn: string, args: Record<string, unknown>, timeoutMs = 6000): Promise<Response> {
+  const key = supabaseKey(env);
+  if (!key) throw new Error('SUPABASE_UNCONFIGURED');
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), timeoutMs);
+  try {
+    return await fetch(`${SUPABASE_URL}/rest/v1/rpc/${fn}`, {
+      method: 'POST',
+      headers: { apikey: key, Authorization: `Bearer ${jwt}`, 'Content-Type': 'application/json' },
+      body: JSON.stringify(args),
+      signal: controller.signal,
+    });
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+function bearer(req: Request): string | null {
+  const h = req.headers.get('Authorization') ?? '';
+  const m = h.match(/^Bearer\s+([A-Za-z0-9._-]{20,4096})$/);
+  return m ? m[1] : null;
+}
+
+/** Unverified `sub` of a JWT — only used as a rate-limit key; Supabase verifies the token. */
+function jwtSub(jwt: string): string {
+  try {
+    const payload = JSON.parse(new TextDecoder().decode(fromB64Url(jwt.split('.')[1] ?? ''))) as { sub?: string };
+    return typeof payload.sub === 'string' ? payload.sub.slice(0, 64) : 'anon';
+  } catch {
+    return 'anon';
+  }
+}
+
+/** Verified user id (Supabase /auth/v1/user). null = invalid token; throws on network trouble. */
+async function verifiedUserId(env: Env, jwt: string): Promise<string | null> {
+  const key = supabaseKey(env);
+  if (!key) throw new Error('SUPABASE_UNCONFIGURED');
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), 5000);
+  try {
+    const res = await fetch(`${SUPABASE_URL}/auth/v1/user`, {
+      headers: { apikey: key, Authorization: `Bearer ${jwt}` },
+      signal: controller.signal,
+    });
+    if (res.status === 401 || res.status === 403) return null;
+    if (!res.ok) throw new Error(`auth_${res.status}`);
+    const u = (await res.json()) as { id?: string };
+    return typeof u.id === 'string' && /^[0-9a-f-]{36}$/i.test(u.id) ? u.id : null;
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+type Guard = { ok: true; jwt: string; sub: string } | { ok: false; res: Response };
+
+/** JWT present + fresh timestamp + unused nonce + per-IP and per-user limits. */
+async function guardPlayerRequest(req: Request, env: Env, ctx: ExecutionContext, scope: string): Promise<Guard> {
+  const jwt = bearer(req);
+  if (!jwt) return { ok: false, res: json({ ok: false, error: 'not_authenticated' }, 401) };
+  const sub = jwtSub(jwt);
+  if (!(await allow(env.AUTH_LIMITER, `rw:ip:${clientIp(req)}`)) || !(await allow(env.AUTH_LIMITER, `rw:u:${scope}:${sub}`))) {
+    return { ok: false, res: json({ ok: false, error: 'rate_limited' }, 429) };
+  }
+  const now = Date.now();
+  const fresh = checkFreshHeaders(req.headers.get('X-ZP-Ts'), req.headers.get('X-ZP-Nonce'), now);
+  if (!fresh.ok) return { ok: false, res: json({ ok: false, error: fresh.error }, 400) };
+  try {
+    const r = await env.DB.prepare('INSERT OR IGNORE INTO req_nonces (k, created_at) VALUES (?, ?)')
+      .bind(`${sub}:${fresh.nonce}`, now)
+      .run();
+    if (!r.meta.changes) return { ok: false, res: json({ ok: false, error: 'replayed_request' }, 409) };
+    if (Math.random() < 0.05) {
+      ctx.waitUntil(env.DB.prepare('DELETE FROM req_nonces WHERE created_at < ?').bind(now - NONCE_TTL_MS).run().then(() => undefined, () => undefined));
+    }
+  } catch {
+    // D1 hiccup: fall through (SQL functions are idempotent anyway)
+  }
+  return { ok: true, jwt, sub };
+}
+
+async function rpcJson(res: Response): Promise<Record<string, unknown> | null> {
+  const data = (await res.json().catch(() => null)) as unknown;
+  return res.ok && data && typeof data === 'object' ? (data as Record<string, unknown>) : null;
+}
+
+/** GET /api/rewards/config — client-safe config (telegram reward on/off, channel, bot). */
+let rewardConfigMemo: { at: number; body: string } | null = null;
+async function handleRewardConfig(env: Env): Promise<Response> {
+  const now = Date.now();
+  if (!rewardConfigMemo || now - rewardConfigMemo.at > 30_000) {
+    const res = await supabaseRpc(env, 'zp_reward_config', {});
+    const data = await rpcJson(res);
+    if (!data) return json({ giftCodes: true, telegram: { enabled: false } }, 200, { 'Cache-Control': 'no-store' });
+    rewardConfigMemo = { at: now, body: JSON.stringify(data) };
+  }
+  return new Response(rewardConfigMemo.body, {
+    status: 200,
+    headers: { 'Content-Type': 'application/json; charset=utf-8', 'Cache-Control': 'public, max-age=60', ...CORS_HEADERS },
+  });
+}
+
+/** POST /api/rewards/redeem {code} — gift code (generic errors, rate-limited here and in SQL). */
+async function handleRedeem(req: Request, env: Env, ctx: ExecutionContext): Promise<Response> {
+  const g = await guardPlayerRequest(req, env, ctx, 'redeem');
+  if (!g.ok) return g.res;
+  const body = await readJson<{ code?: unknown }>(req, 2048);
+  const code = normaliseGiftCode(typeof body?.code === 'string' ? body.code : '');
+  if (code.length < 6 || code.length > 32) return json({ ok: false, error: 'invalid_code' });
+  const res = await supabaseUserRpc(env, g.jwt, 'zp_redeem_gift_code', { p_code: code });
+  if (res.status === 401) return json({ ok: false, error: 'not_authenticated' }, 401);
+  const data = await rpcJson(res);
+  if (!data) return json({ ok: false, error: 'unavailable' }, 503);
+  return json(data);
+}
+
+async function telegramApi(env: Env, method: string, payload: Record<string, unknown>, timeoutMs = 6000): Promise<{ ok: boolean; result?: unknown; description?: string } | null> {
+  if (!env.TELEGRAM_BOT_TOKEN) return null;
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), timeoutMs);
+  try {
+    const res = await fetch(`https://api.telegram.org/bot${env.TELEGRAM_BOT_TOKEN}/${method}`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(payload),
+      signal: controller.signal,
+    });
+    return (await res.json().catch(() => null)) as { ok: boolean; result?: unknown; description?: string } | null;
+  } catch {
+    return null;
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+/** POST /api/rewards/telegram/start — one-time link code + deep links. */
+async function handleTelegramStart(req: Request, env: Env, ctx: ExecutionContext): Promise<Response> {
+  const g = await guardPlayerRequest(req, env, ctx, 'tg');
+  if (!g.ok) return g.res;
+  if (!env.TELEGRAM_BOT_TOKEN) return json({ ok: false, error: 'disabled' });
+  const res = await supabaseUserRpc(env, g.jwt, 'zp_telegram_link_start', {});
+  if (res.status === 401) return json({ ok: false, error: 'not_authenticated' }, 401);
+  const data = await rpcJson(res);
+  if (!data) return json({ ok: false, error: 'unavailable' }, 503);
+  if (!data.ok) return json(data);
+  const bot = String(data.bot ?? '').replace(/^@/, '');
+  const channel = String(data.channel ?? '').replace(/^@/, '');
+  return json({
+    ok: true,
+    botUrl: `https://t.me/${bot}?start=${encodeURIComponent(String(data.code))}`,
+    channelUrl: `https://t.me/${channel}`,
+    expiresIn: data.expires_in ?? 1200,
+  });
+}
+
+/** POST /api/rewards/telegram/claim — verify membership with getChatMember, then grant once. */
+async function handleTelegramClaim(req: Request, env: Env, ctx: ExecutionContext): Promise<Response> {
+  const g = await guardPlayerRequest(req, env, ctx, 'tg');
+  if (!g.ok) return g.res;
+  if (!env.TELEGRAM_BOT_TOKEN) return json({ ok: false, error: 'disabled' });
+  let userId: string | null;
+  try {
+    userId = await verifiedUserId(env, g.jwt);
+  } catch {
+    return json({ ok: false, error: 'unavailable' }, 503);
+  }
+  if (!userId) return json({ ok: false, error: 'not_authenticated' }, 401);
+  const info = await rpcJson(await supabaseRpc(env, 'zp_srv_telegram_lookup', { p_token: env.ADMIN_TOKEN, p_user: userId }));
+  if (!info || !info.ok) return json({ ok: false, error: 'unavailable' }, 503);
+  const cfg = (info.config ?? {}) as { enabled?: boolean; channel?: string };
+  if (!cfg.enabled || !cfg.channel) return json({ ok: false, error: 'disabled' });
+  if (info.rewarded) return json({ ok: true, duplicate: true, reward: 0 });
+  const tgUserId = Number(info.tg_user_id ?? 0);
+  if (!tgUserId) return json({ ok: false, error: 'not_linked' });
+  const member = await telegramApi(env, 'getChatMember', { chat_id: channelChatId(cfg.channel), user_id: tgUserId });
+  if (!member) return json({ ok: false, error: 'unavailable' }, 503); // ambiguous: never grant
+  if (!member.ok) {
+    // "user not found" means not a member; anything else (bot not admin, bad channel) is a server problem
+    const notFound = /user not found|participant_id_invalid|member not found/i.test(member.description ?? '');
+    return notFound ? json({ ok: false, error: 'not_member' }) : json({ ok: false, error: 'unavailable' }, 503);
+  }
+  if (!isChannelMemberStatus(member.result as { status?: string; is_member?: boolean })) {
+    return json({ ok: false, error: 'not_member' });
+  }
+  const grant = await rpcJson(
+    await supabaseRpc(env, 'zp_srv_channel_grant', { p_token: env.ADMIN_TOKEN, p_user: userId, p_tg_user_id: tgUserId })
+  );
+  if (!grant) return json({ ok: false, error: 'unavailable' }, 503);
+  return json(grant);
+}
+
+/** POST /api/telegram/webhook — Telegram → Worker (secret_token header checked). Always 200 to Telegram. */
+async function handleTelegramWebhook(req: Request, env: Env): Promise<Response> {
+  if (!env.TELEGRAM_BOT_TOKEN) return json({ ok: false }, 404);
+  const expected = await deriveWebhookSecret(env.TELEGRAM_BOT_TOKEN);
+  const got = req.headers.get('X-Telegram-Bot-Api-Secret-Token') ?? '';
+  if (!constantTimeEqual(got, expected)) return json({ ok: false }, 401);
+  const update = await readJson<{ message?: { text?: string; from?: { id?: number; is_bot?: boolean }; chat?: { id?: number; type?: string } } }>(req, 32 * 1024);
+  const msg = update?.message;
+  const fromId = Number(msg?.from?.id ?? 0);
+  const chatId = msg?.chat?.id;
+  if (!msg || !fromId || msg.from?.is_bot || msg.chat?.type !== 'private' || chatId == null) return json({ ok: true });
+  const code = parseStartCode(msg.text);
+  let reply: string = BOT_TEXT.hello;
+  if (code) {
+    try {
+      const r = await rpcJson(await supabaseRpc(env, 'zp_srv_telegram_link', { p_token: env.ADMIN_TOKEN, p_code: code, p_tg_user_id: fromId }));
+      reply = botReplyFor(r as { ok?: boolean; error?: string } | null);
+    } catch {
+      reply = BOT_TEXT.error;
+    }
+  } else if (typeof msg.text === 'string' && msg.text.startsWith('/start ')) {
+    reply = BOT_TEXT.invalid;
+  }
+  await telegramApi(env, 'sendMessage', { chat_id: chatId, text: reply }, 4000);
+  return json({ ok: true });
+}
+
+/** POST /api/admin/telegram/setup {channel?, reward?, enabled?} — webhook + config in one call. */
+async function handleTelegramSetup(req: Request, env: Env): Promise<Response> {
+  if (!isAdmin(req, env)) return json({ error: 'unauthorized' }, 401);
+  if (!env.TELEGRAM_BOT_TOKEN) return json({ ok: false, error: 'TELEGRAM_BOT_TOKEN secret is not set' }, 400);
+  const b = (await readJson<{ channel?: string; reward?: number; enabled?: boolean }>(req, 4096)) ?? {};
+  const me = await telegramApi(env, 'getMe', {});
+  const bot = (me?.result as { username?: string; id?: number } | undefined) ?? {};
+  if (!me?.ok || !bot.username || !validBotUsername(bot.username)) return json({ ok: false, error: 'getMe failed (bad token?)', detail: me }, 502);
+  const url = new URL(req.url);
+  const hook = await telegramApi(env, 'setWebhook', {
+    url: `${url.origin}/api/telegram/webhook`,
+    secret_token: await deriveWebhookSecret(env.TELEGRAM_BOT_TOKEN),
+    allowed_updates: ['message'],
+    drop_pending_updates: true,
+  });
+  if (!hook?.ok) return json({ ok: false, error: 'setWebhook failed', detail: hook }, 502);
+  const patch: Record<string, unknown> = { bot: bot.username };
+  let botIsAdmin: boolean | null = null;
+  if (typeof b.channel === 'string' && b.channel) {
+    const channel = b.channel.replace(/^https?:\/\/t\.me\//i, '').replace(/^@/, '');
+    if (!validChannelUsername(channel)) return json({ ok: false, error: 'channel must be a public @username' }, 400);
+    patch.channel = channel;
+    const adm = await telegramApi(env, 'getChatMember', { chat_id: `@${channel}`, user_id: bot.id });
+    botIsAdmin = Boolean(adm?.ok && (adm.result as { status?: string }).status === 'administrator');
+  }
+  if (typeof b.reward === 'number') patch.reward = Math.round(b.reward);
+  if (typeof b.enabled === 'boolean') {
+    if (b.enabled && botIsAdmin === false) return json({ ok: false, error: 'make the bot an administrator of the channel first' }, 400);
+    patch.enabled = b.enabled;
+  }
+  const cfg = await rpcJson(await supabaseRpc(env, 'zp_srv_set_telegram_config', { p_token: env.ADMIN_TOKEN, p_patch: patch }));
+  rewardConfigMemo = null;
+  return json({ ok: Boolean(cfg?.ok), bot: bot.username, webhook: true, botIsAdmin, config: cfg }, cfg?.ok ? 200 : 502);
+}
+
+/** POST /api/admin/gift-codes {coins, maxUses, code?, expiresAt?, label?, note?} */
+async function handleAdminGiftCode(req: Request, env: Env): Promise<Response> {
+  if (!isAdmin(req, env)) return json({ error: 'unauthorized' }, 401);
+  const b = await readJson<{ code?: string; coins?: number; maxUses?: number; expiresAt?: string; label?: string; note?: string }>(req, 4096);
+  if (!b || typeof b.coins !== 'number' || typeof b.maxUses !== 'number') return json({ ok: false, error: 'coins and maxUses are required' }, 400);
+  const code = b.code ? b.code : generateGiftCode(crypto.getRandomValues(new Uint8Array(12)));
+  const r = await rpcJson(
+    await supabaseRpc(env, 'zp_admin_create_gift_code', {
+      p_token: env.ADMIN_TOKEN,
+      p_code: code,
+      p_coins: Math.round(b.coins),
+      p_max_uses: Math.round(b.maxUses),
+      p_expires_at: b.expiresAt ?? null,
+      p_label: b.label ?? 'کد هدیه',
+      p_note: b.note ?? null,
+    })
+  );
+  if (!r) return json({ ok: false, error: 'unavailable' }, 502);
+  return json(r.ok ? { ...r, display: code } : r, r.ok ? 200 : 400);
+}
+
+/** POST /api/purchases/verify {sku, originalJson, signature} — RSA check, unique token, ledger credit. */
+async function handlePurchaseVerify(req: Request, env: Env, ctx: ExecutionContext): Promise<Response> {
+  const g = await guardPlayerRequest(req, env, ctx, 'buy');
+  if (!g.ok) return g.res;
+  const b = await readJson<{ sku?: string; originalJson?: string; signature?: string }>(req, 16 * 1024);
+  const sku = typeof b?.sku === 'string' ? b.sku : '';
+  if (!b || !MYKET_SKU_COINS[sku] || typeof b.originalJson !== 'string' || typeof b.signature !== 'string') {
+    return json({ ok: false, error: 'bad_request', final: true }, 400);
+  }
+  if (!env.MYKET_RSA_PUBLIC_KEY) return json({ ok: false, error: 'unavailable' }, 503);
+  const parsed = parseMyketPurchase(b.originalJson, sku);
+  if (!parsed.ok) return json({ ok: false, error: parsed.error, final: true }, 400);
+  if (!(await verifyMyketSignature(env.MYKET_RSA_PUBLIC_KEY, b.originalJson, b.signature))) {
+    return json({ ok: false, error: 'bad_signature', final: true }, 400);
+  }
+  let userId: string | null;
+  try {
+    userId = await verifiedUserId(env, g.jwt);
+  } catch {
+    return json({ ok: false, error: 'unavailable' }, 503);
+  }
+  if (!userId) return json({ ok: false, error: 'not_authenticated' }, 401);
+  const r = await rpcJson(
+    await supabaseRpc(env, 'zp_srv_record_purchase', {
+      p_token: env.ADMIN_TOKEN,
+      p_user: userId,
+      p_purchase_token: parsed.data.purchaseToken,
+      p_order_id: parsed.data.orderId,
+      p_sku: sku,
+      p_purchase_time: parsed.data.purchaseTime ? new Date(parsed.data.purchaseTime).toISOString() : null,
+    })
+  );
+  if (!r) return json({ ok: false, error: 'unavailable' }, 503);
+  return json(r.ok ? r : { ...r, final: true }, r.ok ? 200 : 409);
+}
+
+/* ----------------------------------------------------------------------------
  * Router
  * -------------------------------------------------------------------------- */
 export default {
@@ -1091,6 +1430,8 @@ export default {
             models: MODEL_CHAIN,
             gemini: Boolean(env.GEMINI_API_KEY),
             notifications: Boolean(supabaseKey(env)),
+            purchaseVerify: Boolean(env.MYKET_RSA_PUBLIC_KEY),
+            telegramReward: Boolean(env.TELEGRAM_BOT_TOKEN),
           },
           200,
           { 'Cache-Control': 'no-store' }
@@ -1116,6 +1457,15 @@ export default {
 
       if (pathname === '/api/notifications/broadcast' && req.method === 'GET') return handleBroadcast(req, env);
       if (pathname === '/api/admin/notify' && req.method === 'POST') return handleAdminNotify(req, env);
+
+      if (pathname === '/api/rewards/config' && req.method === 'GET') return handleRewardConfig(env);
+      if (pathname === '/api/rewards/redeem' && req.method === 'POST') return handleRedeem(req, env, ctx);
+      if (pathname === '/api/rewards/telegram/start' && req.method === 'POST') return handleTelegramStart(req, env, ctx);
+      if (pathname === '/api/rewards/telegram/claim' && req.method === 'POST') return handleTelegramClaim(req, env, ctx);
+      if (pathname === '/api/telegram/webhook' && req.method === 'POST') return handleTelegramWebhook(req, env);
+      if (pathname === '/api/purchases/verify' && req.method === 'POST') return handlePurchaseVerify(req, env, ctx);
+      if (pathname === '/api/admin/telegram/setup' && req.method === 'POST') return handleTelegramSetup(req, env);
+      if (pathname === '/api/admin/gift-codes' && req.method === 'POST') return handleAdminGiftCode(req, env);
 
       if (pathname === '/api/auth/register' && req.method === 'POST') return handleRegister(req, env);
       if (pathname === '/api/auth/login' && req.method === 'POST') return handleLogin(req, env);

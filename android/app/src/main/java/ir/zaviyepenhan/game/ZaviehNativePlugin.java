@@ -320,6 +320,10 @@ public class ZaviehNativePlugin extends Plugin {
         if (p != null) {
             ret.put("orderId", p.getOrderId());
             ret.put("purchaseToken", p.getToken());
+            // v1.3.0: signed receipt for server-side verification (RSA signature + unique token)
+            ret.put("originalJson", p.getOriginalJson());
+            ret.put("signature", p.getSignature());
+            ret.put("sku", p.getSku());
         }
         call.resolve(ret);
     }
