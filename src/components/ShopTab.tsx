@@ -39,6 +39,8 @@ interface ShopTabProps {
   state: PlayerState;
   adLoadingPlacement: AdPlacementKey | null;
   purchasingBundleKey: MyketProductKey | null;
+  /** true while the server confirms a paid purchase's receipt */
+  purchaseVerifying?: boolean;
   onStartRewardVideo: (kind: 'double_chest' | 'daily_ad') => void;
   inviteCode: string;
   onRedeemReferralCode: (code: string) => Promise<{ ok: boolean; message: string }>;
@@ -54,6 +56,7 @@ export const ShopTab: React.FC<ShopTabProps> = ({
   state,
   adLoadingPlacement,
   purchasingBundleKey,
+  purchaseVerifying = false,
   onStartRewardVideo,
   inviteCode,
   onRedeemReferralCode,
@@ -416,7 +419,9 @@ export const ShopTab: React.FC<ShopTabProps> = ({
                   }`}
                 >
                   {isLoading ? (
-                    <span className="text-[10px] leading-tight">در حال اتصال به درگاه مایکت...</span>
+                    <span className="text-[10px] leading-tight">
+                      {purchaseVerifying ? 'در حال تأیید خرید…' : 'در حال اتصال به درگاه مایکت...'}
+                    </span>
                   ) : (
                     <span className="whitespace-nowrap">{bundle.priceLabelFa}</span>
                   )}

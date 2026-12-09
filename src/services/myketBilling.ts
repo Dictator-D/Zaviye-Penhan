@@ -71,11 +71,11 @@ export const MYKET_BROWSER_UNAVAILABLE_TOAST_FA =
 
 /** hardening/iap: the billing answer had no valid signed receipt — nothing is added. */
 export const MYKET_RECEIPT_INVALID_TOAST_FA =
-  'رسید این خرید از طرف مایکت تأیید نشد؛ سکه‌ای اضافه نشد. اگر مبلغی کم شده، از بخش پشتیبانی مایکت پیگیری کن.';
+  'این خرید تأیید نشد و سکه‌ای اضافه نشد. اگر مبلغی از حسابت کم شده، پشتیبانی مایکت پیگیری‌اش می‌کند.';
 
 /** hardening/iap: paid, but the server could not be reached yet — coins arrive after confirmation. */
 export const MYKET_RECEIPT_DEFERRED_TOAST_FA =
-  'پرداختت ثبت شد؛ سکه‌ها به‌محض تأیید سرور (با اتصال به اینترنت) به حسابت اضافه می‌شوند.';
+  'پرداختت ثبت شد؛ سکه‌ها بعد از تأیید خرید (به‌محض وصل شدن اینترنت) خودکار اضافه می‌شوند.';
 
 export const MYKET_PAYMENT_FAILED_TOAST_FA =
   'پرداخت تکمیل نشد یا توسط کاربر لغو گردید؛ هیچ مبلغی کسر نشده است.';

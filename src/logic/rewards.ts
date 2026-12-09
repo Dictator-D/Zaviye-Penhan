@@ -110,7 +110,16 @@ export function enqueueReceipt(queue: PurchaseReceipt[], r: PurchaseReceipt): Pu
   if (!r.token || !r.originalJson || !r.signature) return queue;
   if (queue.some((q) => q.token === r.token)) return queue;
   const next = [...queue, r];
-  return next.length > RECEIPT_QUEUE_MAX ? next.slice(next.length - RECEIPT_QUEUE_MAX) : next;
+  if (next.length <= RECEIPT_QUEUE_MAX) return next;
+  // trim the oldest already-credited receipts only: a purchase whose coins are still owed is never evicted
+  let excess = next.length - RECEIPT_QUEUE_MAX;
+  return next.filter((q) => {
+    if (excess > 0 && q.credited !== false) {
+      excess -= 1;
+      return false;
+    }
+    return true;
+  });
 }
 
 export type ReceiptOutcome = 'verified' | 'rejected' | 'retry';
@@ -182,3 +191,23 @@ function randomBytes(n: number): Uint8Array {
 export function isSafeTelegramUrl(url: string): boolean {
   return /^https:\/\/t\.me\/[A-Za-z0-9_]{4,64}(\?start=zp[0-9a-f]{24})?$/.test(url);
 }
+
+/* ----------------------------------------------------------------------------
+ * hardening/iap: rewarded ads. The server's daily cap (zp_ad_reward) is binding; offline or server
+ * trouble fails open (the cloud-save budget bounds that case).
+ * -------------------------------------------------------------------------- */
+export type AdRewardReport = 'allowed' | 'denied' | 'offline';
+
+export function interpretAdRewardRpc(data: unknown, error: unknown): AdRewardReport {
+  if (error || !data) return 'offline';
+  const d = data as { ok?: boolean; allowed?: boolean };
+  if (d.ok && d.allowed === false) return 'denied';
+  return d.ok ? 'allowed' : 'offline';
+}
+
+/** 'limit' = show the gentle «سقف ویدیوهای جایزه‌دار امروز پر شده» message and grant nothing. */
+export function adRewardGrantDecision(report: AdRewardReport): 'grant' | 'limit' {
+  return report === 'denied' ? 'limit' : 'grant';
+}
+
+export const AD_DAILY_LIMIT_TOAST_FA = 'سقف ویدیوهای جایزه‌دار امروز پر شده؛ فردا دوباره سر بزن.';
