@@ -14,7 +14,8 @@ Live URL: https://zaviye-penhan-api.hh09981960321.workers.dev
 | `/api/content/manifest` | PUT | publish new stages (header `X-Admin-Token`) |
 | `/api/rewards/config` | GET | gift-code / Telegram-reward config for the app — see `docs/rewards.md` |
 | `/api/rewards/redeem`, `/api/rewards/telegram/start`, `/api/rewards/telegram/claim` | POST | player rewards (Supabase JWT + `X-ZP-Ts` + `X-ZP-Nonce`, per-IP/per-user limits) |
-| `/api/purchases/verify` | POST | Myket receipt RSA check → ledger credit (unique purchase token) |
+| `/api/purchases/verify` | POST | Myket receipt RSA check → ledger credit (unique purchase token); forged / reused receipts are flagged |
+| `/api/purchases/check` | POST | receipt signature check without a ledger write (signed-out players); `/health.purchaseKeyFp` = key fingerprint |
 | `/api/telegram/webhook` | POST | Telegram bot webhook (secret_token derived from `TELEGRAM_BOT_TOKEN`) |
 | `/api/admin/gift-codes`, `/api/admin/telegram/setup` | POST | admin (`X-Admin-Token`) |
 | `/api/auth/register`, `/api/auth/login` | POST | mobile + password accounts (PBKDF2-SHA256, 100k iterations, random salt, lockout after 8 failures) |

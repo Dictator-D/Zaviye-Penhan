@@ -47,6 +47,9 @@ import {
 import {
   getAttachedNativeMyketBridge,
   getMyketBillingStatusLabelFa,
+  MYKET_RECEIPT_DEFERRED_TOAST_FA,
+  MYKET_RECEIPT_INVALID_TOAST_FA,
+  getMyketCoinBundleByKey,
   initiateMyketBundlePurchase,
   type MyketProductKey,
 } from './services/myketBilling';
@@ -69,8 +72,9 @@ import {
   clearSpendQueue,
   fetchRewardConfig,
   fetchTelegramRewarded,
+  confirmPurchaseReceipt,
   flushPurchaseReceipts,
-  queuePurchaseReceipt,
+  setPurchaseCreditHandler,
   recordCoinSpend,
   redeemGiftCode,
   reportAdReward,
@@ -309,6 +313,27 @@ export default function App() {
     setState((prev) => ({ ...prev, coins: adoptServerClamp(prev.coins, uploaded, server) }));
   }, []);
 
+  // hardening/iap: a purchase the server could not confirm at once is credited when a later flush
+  // (launch, sign-in, cloud sync) gets its "ok"; the receipt is marked credited before this runs.
+  useEffect(() => {
+    setPurchaseCreditHandler((coins, sku) => {
+      const bundle = getMyketCoinBundleByKey(sku as MyketProductKey);
+      setState((prev) => ({ ...prev, coins: prev.coins + coins }));
+      setCelebration({
+        mode: 'purchase',
+        rewardType: 'coins',
+        amount: coins,
+        unitLabel: 'سکه طلایی',
+        customBadge: 'خرید امن مایکت',
+        customTitle: 'خریدت تأیید شد!',
+        sourceLabel: `بسته «${bundle?.title ?? 'سکه'}» با تأیید سرور به خزانه‌ت اضافه شد!`,
+        boxKind: 'chest',
+        flyCoinsOnClaim: true,
+      });
+    });
+    flushPurchaseReceipts().catch(() => {});
+    return () => setPurchaseCreditHandler(null);
+  }, []);
   // v1.3.0: reward config (Telegram channel card on/off) + pending Myket receipts
   useEffect(() => {
     fetchRewardConfig().then(setRewardConfig).catch(() => {});
@@ -683,7 +708,14 @@ export default function App() {
     const outcome = await requestRewardedAd(placement, { simulateFailure: simulateAdFailure });
     setAdLoadingPlacement(null);
     if (accountSession && coinBearing && outcome.action === 'completed_native') {
-      reportAdReward(placement, cfg.rewardCoins).catch(() => {});
+      // hardening/iap: the server's daily cap is binding (offline / server trouble still fails open;
+      // the cloud-save budget bounds that case)
+      const report = await reportAdReward(placement, cfg.rewardCoins).catch(() => 'offline' as const);
+      if (report === 'denied') {
+        soundEngine.playWrongBuzz();
+        showToastMessage('سقف ویدیوهای جایزه‌دار امروز پر شده؛ فردا دوباره سر بزن.');
+        return;
+      }
     }
 
     if (outcome.action === 'failed') {
@@ -1032,10 +1064,27 @@ export default function App() {
       return;
     }
 
-    // v1.3.0: the signed receipt is verified again on the server (ledger credit, unique token).
-    if (outcome.status === 'verified' && outcome.receipt) {
-      queuePurchaseReceipt(outcome.receipt);
-      if (accountSession) flushPurchaseReceipts().catch(() => {});
+    // hardening/iap: a real (native) purchase is credited only after the server accepted its signed
+    // receipt (signed in: verified + recorded in the ledger; signed out: signature check). A fake
+    // billing answer (Lucky Patcher style) has no valid receipt and adds nothing.
+    if (outcome.status === 'verified' && outcome.mode === 'native') {
+      if (!outcome.receipt) {
+        soundEngine.playWrongBuzz();
+        showToastMessage(MYKET_RECEIPT_INVALID_TOAST_FA);
+        return;
+      }
+      setPurchasingBundleKey(productKey);
+      const decision = await confirmPurchaseReceipt({ ...outcome.receipt, coins: outcome.bundle.coins });
+      setPurchasingBundleKey(null);
+      if (decision === 'reject') {
+        soundEngine.playWrongBuzz();
+        showToastMessage(MYKET_RECEIPT_INVALID_TOAST_FA);
+        return;
+      }
+      if (decision === 'defer') {
+        showToastMessage(MYKET_RECEIPT_DEFERRED_TOAST_FA);
+        return;
+      }
     }
 
     // Verified payment confirmation ONLY -> grant coins + Fireworks & Thank-You Modal

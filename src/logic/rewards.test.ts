@@ -14,6 +14,8 @@ import {
   normaliseRedeemCode,
   randomId,
   receiptOutcome,
+  purchaseCreditDecision,
+  isUncreditedReceipt,
   type PurchaseReceipt,
   type SpendItem,
 } from './rewards';
@@ -102,4 +104,27 @@ test('generic gift error messages do not reveal why a code failed', () => {
   assert.equal(messageFor(GIFT_ERRORS_FA, 'invalid_code', 'x'), GIFT_ERRORS_FA.invalid_code);
   assert.equal(messageFor(GIFT_ERRORS_FA, 'expired', 'fallback'), 'fallback');
   assert.equal(messageFor(GIFT_ERRORS_FA, undefined, 'fallback'), 'fallback');
+});
+
+test('hardening/iap: a purchase is credited only on a definitive server ok', () => {
+  // signed in (/verify)
+  assert.equal(purchaseCreditDecision('verify', 200, { ok: true }), 'credit');
+  assert.equal(purchaseCreditDecision('verify', 200, { ok: true, duplicate: true } as { ok: boolean }), 'credit');
+  assert.equal(purchaseCreditDecision('verify', 400, { ok: false, final: true }), 'reject'); // bad signature etc.
+  assert.equal(purchaseCreditDecision('verify', 409, { ok: false, final: true }), 'reject'); // token used by another account
+  assert.equal(purchaseCreditDecision('verify', 0, null), 'defer');
+  assert.equal(purchaseCreditDecision('verify', 503, { ok: false }), 'defer');
+  assert.equal(purchaseCreditDecision('verify', 429, { ok: false }), 'defer');
+  // signed out (/check)
+  assert.equal(purchaseCreditDecision('check', 200, { ok: true, valid: true }), 'credit');
+  assert.equal(purchaseCreditDecision('check', 200, { ok: true, valid: false }), 'reject');
+  assert.equal(purchaseCreditDecision('check', 400, { ok: false, valid: false, final: true }), 'defer');
+  assert.equal(purchaseCreditDecision('check', 0, null), 'defer');
+});
+
+test('hardening/iap: receipts queued by 1.3.0 (no credited flag) count as already credited', () => {
+  const base: PurchaseReceipt = { sku: 'coins_500', originalJson: '{}', signature: 's', token: 't', addedAt: 0, attempts: 0 };
+  assert.equal(isUncreditedReceipt(base), false);
+  assert.equal(isUncreditedReceipt({ ...base, credited: true }), false);
+  assert.equal(isUncreditedReceipt({ ...base, credited: false, coins: 500 }), true);
 });

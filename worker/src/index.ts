@@ -22,6 +22,7 @@ import { type AppVersionConfig, DEFAULT_APP_CONFIG, normaliseAppConfig } from '.
 import {
   BOT_TEXT,
   MYKET_SKU_COINS,
+  type MyketPurchaseData,
   botReplyFor,
   channelChatId,
   checkFreshHeaders,
@@ -81,7 +82,7 @@ const MODEL_THINKING: Record<string, Record<string, unknown> | undefined> = {
   'gemini-3-flash-preview': { thinkingLevel: 'minimal' },
 };
 const SUPABASE_URL = 'https://upfacxrhhpjevcreuwft.supabase.co';
-const API_REVISION = '2026-12-09-rewards';
+const API_REVISION = '2026-12-09-iap';
 
 const PBKDF2_ITERATIONS = 100_000; // Workers WebCrypto maximum
 const TOKEN_TTL_SEC = 60 * 60 * 24 * 180; // 180 days
@@ -1376,6 +1377,45 @@ async function handleAdminGiftCode(req: Request, env: Env): Promise<Response> {
   return json(r.ok ? { ...r, display: code } : r, r.ok ? 200 : 400);
 }
 
+/** Receipt errors that prove the receipt was not a real purchase of that pack for this account. */
+const FORGED_RECEIPT_ERRORS = new Set(['bad_signature', 'wrong_package', 'wrong_sku', 'not_purchased', 'bad_token', 'token_used', 'order_used']);
+
+/** sha256(originalJson + '.' + signature) — idempotency key for a rejected receipt. */
+async function receiptHash(originalJson: string, signature: string): Promise<string> {
+  return sha256Hex(`${originalJson}.${signature}`);
+}
+
+/**
+ * Tells SQL that this account presented a forged / reused receipt for `sku`: exactly that pack's coins
+ * are removed from the account's next cloud upload (the 1.3.0 app credits the pack locally before the
+ * server answers). Best effort: a failure here never changes the answer to the client.
+ */
+async function flagForgedReceipt(env: Env, userId: string, sku: string, reason: string, originalJson: string, signature: string): Promise<void> {
+  try {
+    await supabaseRpc(env, 'zp_srv_flag_receipt', {
+      p_token: env.ADMIN_TOKEN,
+      p_user: userId,
+      p_sku: sku,
+      p_reason: reason,
+      p_receipt_hash: await receiptHash(originalJson, signature),
+    });
+  } catch {
+    // ignore
+  }
+}
+
+/** Signature + payload check shared by /verify and /check. */
+async function checkMyketReceipt(env: Env, sku: string, originalJson: string, signature: string): Promise<
+  { ok: true; data: MyketPurchaseData } | { ok: false; error: string }
+> {
+  const parsed = parseMyketPurchase(originalJson, sku);
+  if (!parsed.ok) return parsed;
+  if (!(await verifyMyketSignature(env.MYKET_RSA_PUBLIC_KEY ?? '', originalJson, signature))) {
+    return { ok: false, error: 'bad_signature' };
+  }
+  return parsed;
+}
+
 /** POST /api/purchases/verify {sku, originalJson, signature} — RSA check, unique token, ledger credit. */
 async function handlePurchaseVerify(req: Request, env: Env, ctx: ExecutionContext): Promise<Response> {
   const g = await guardPlayerRequest(req, env, ctx, 'buy');
@@ -1386,11 +1426,6 @@ async function handlePurchaseVerify(req: Request, env: Env, ctx: ExecutionContex
     return json({ ok: false, error: 'bad_request', final: true }, 400);
   }
   if (!env.MYKET_RSA_PUBLIC_KEY) return json({ ok: false, error: 'unavailable' }, 503);
-  const parsed = parseMyketPurchase(b.originalJson, sku);
-  if (!parsed.ok) return json({ ok: false, error: parsed.error, final: true }, 400);
-  if (!(await verifyMyketSignature(env.MYKET_RSA_PUBLIC_KEY, b.originalJson, b.signature))) {
-    return json({ ok: false, error: 'bad_signature', final: true }, 400);
-  }
   let userId: string | null;
   try {
     userId = await verifiedUserId(env, g.jwt);
@@ -1398,18 +1433,52 @@ async function handlePurchaseVerify(req: Request, env: Env, ctx: ExecutionContex
     return json({ ok: false, error: 'unavailable' }, 503);
   }
   if (!userId) return json({ ok: false, error: 'not_authenticated' }, 401);
+  const checked = await checkMyketReceipt(env, sku, b.originalJson, b.signature);
+  if (!checked.ok) {
+    if (FORGED_RECEIPT_ERRORS.has(checked.error)) await flagForgedReceipt(env, userId, sku, checked.error, b.originalJson, b.signature);
+    return json({ ok: false, error: checked.error, final: true }, 400);
+  }
   const r = await rpcJson(
     await supabaseRpc(env, 'zp_srv_record_purchase', {
       p_token: env.ADMIN_TOKEN,
       p_user: userId,
-      p_purchase_token: parsed.data.purchaseToken,
-      p_order_id: parsed.data.orderId,
+      p_purchase_token: checked.data.purchaseToken,
+      p_order_id: checked.data.orderId,
       p_sku: sku,
-      p_purchase_time: parsed.data.purchaseTime ? new Date(parsed.data.purchaseTime).toISOString() : null,
+      p_purchase_time: checked.data.purchaseTime ? new Date(checked.data.purchaseTime).toISOString() : null,
     })
   );
   if (!r) return json({ ok: false, error: 'unavailable' }, 503);
+  if (!r.ok && FORGED_RECEIPT_ERRORS.has(String(r.error))) {
+    await flagForgedReceipt(env, userId, sku, String(r.error), b.originalJson, b.signature);
+  }
   return json(r.ok ? r : { ...r, final: true }, r.ok ? 200 : 409);
+}
+
+/**
+ * POST /api/purchases/check {sku, originalJson, signature} — signature / payload / not-yet-used check
+ * for players who are not signed in (no ledger write). Lets the app refuse a fake "purchase"
+ * (Lucky Patcher style billing emulation) before it credits anything. Per-IP rate limited.
+ */
+async function handlePurchaseCheck(req: Request, env: Env): Promise<Response> {
+  if (!(await allow(env.AUTH_LIMITER, `pc:ip:${clientIp(req)}`))) return json({ ok: false, error: 'rate_limited' }, 429);
+  const b = await readJson<{ sku?: string; originalJson?: string; signature?: string }>(req, 16 * 1024);
+  const sku = typeof b?.sku === 'string' ? b.sku : '';
+  if (!b || !MYKET_SKU_COINS[sku] || typeof b.originalJson !== 'string' || typeof b.signature !== 'string') {
+    return json({ ok: false, valid: false, error: 'bad_request', final: true }, 400);
+  }
+  if (!env.MYKET_RSA_PUBLIC_KEY) return json({ ok: false, error: 'unavailable' }, 503);
+  const checked = await checkMyketReceipt(env, sku, b.originalJson, b.signature);
+  if (!checked.ok) return json({ ok: true, valid: false, error: checked.error, final: true }, 200);
+  // already credited to an account? (public table read is not possible for anon: ask SQL)
+  let used: Record<string, unknown> | null = null;
+  try {
+    used = await rpcJson(await supabaseRpc(env, 'zp_srv_purchase_used', { p_token: env.ADMIN_TOKEN, p_purchase_token: checked.data.purchaseToken }));
+  } catch {
+    used = null; // unknown: the signed-in /verify still enforces uniqueness
+  }
+  if (used && used.used === true) return json({ ok: true, valid: false, error: 'token_used', final: true }, 200);
+  return json({ ok: true, valid: true, coins: MYKET_SKU_COINS[sku] }, 200);
 }
 
 /* ----------------------------------------------------------------------------
@@ -1431,6 +1500,8 @@ export default {
             gemini: Boolean(env.GEMINI_API_KEY),
             notifications: Boolean(supabaseKey(env)),
             purchaseVerify: Boolean(env.MYKET_RSA_PUBLIC_KEY),
+            // public key fingerprint (sha256 of the base64 without whitespace, 16 hex) to compare with the app build
+            purchaseKeyFp: env.MYKET_RSA_PUBLIC_KEY ? (await sha256Hex(env.MYKET_RSA_PUBLIC_KEY.replace(/\s+/g, ''))).slice(0, 16) : null,
             telegramReward: Boolean(env.TELEGRAM_BOT_TOKEN),
           },
           200,
@@ -1464,6 +1535,7 @@ export default {
       if (pathname === '/api/rewards/telegram/claim' && req.method === 'POST') return handleTelegramClaim(req, env, ctx);
       if (pathname === '/api/telegram/webhook' && req.method === 'POST') return handleTelegramWebhook(req, env);
       if (pathname === '/api/purchases/verify' && req.method === 'POST') return handlePurchaseVerify(req, env, ctx);
+      if (pathname === '/api/purchases/check' && req.method === 'POST') return handlePurchaseCheck(req, env);
       if (pathname === '/api/admin/telegram/setup' && req.method === 'POST') return handleTelegramSetup(req, env);
       if (pathname === '/api/admin/gift-codes' && req.method === 'POST') return handleAdminGiftCode(req, env);
 

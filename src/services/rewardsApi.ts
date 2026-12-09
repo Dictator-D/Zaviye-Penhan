@@ -14,13 +14,16 @@ import { getSupabase } from './supabaseClient';
 import {
   type PurchaseReceipt,
   type SpendItem,
+  type PurchaseCreditDecision,
   GIFT_ERRORS_FA,
   RECEIPT_MAX_ATTEMPTS,
   TELEGRAM_ERRORS_FA,
   dropSentSpends,
   enqueueReceipt,
   enqueueSpend,
+  isUncreditedReceipt,
   messageFor,
+  purchaseCreditDecision,
   randomId,
   receiptOutcome,
 } from '../logic/rewards';
@@ -192,6 +195,9 @@ export async function startTelegramLink(): Promise<
 
 /* ----------------------------------------------------------------------------
  * C. Myket receipts
+ *  hardening/iap: a pack's coins are added locally only after the server accepted its receipt
+ *  (signed in: /verify, which also credits the ledger; signed out: /check). A receipt the server
+ *  could not answer yet stays queued uncredited and is credited by a later flush.
  * -------------------------------------------------------------------------- */
 export function queuePurchaseReceipt(r: Omit<PurchaseReceipt, 'addedAt' | 'attempts'>): void {
   writeList(RECEIPT_QUEUE_KEY, enqueueReceipt(readList<PurchaseReceipt>(RECEIPT_QUEUE_KEY), { ...r, addedAt: Date.now(), attempts: 0 }));
@@ -201,13 +207,83 @@ export function pendingReceiptCount(): number {
   return readList<PurchaseReceipt>(RECEIPT_QUEUE_KEY).length;
 }
 
+function updateReceipt(token: string, patch: Partial<PurchaseReceipt>): void {
+  writeList(RECEIPT_QUEUE_KEY, readList<PurchaseReceipt>(RECEIPT_QUEUE_KEY).map((q) => (q.token === token ? { ...q, ...patch } : q)));
+}
+function removeReceipt(token: string): void {
+  writeList(RECEIPT_QUEUE_KEY, readList<PurchaseReceipt>(RECEIPT_QUEUE_KEY).filter((q) => q.token !== token));
+}
+
+/** Called when a deferred purchase was accepted by the server: add its coins locally (once). */
+export type PurchaseCreditHandler = (coins: number, sku: string) => void;
+let creditHandler: PurchaseCreditHandler | null = null;
+export function setPurchaseCreditHandler(fn: PurchaseCreditHandler | null): void {
+  creditHandler = fn;
+}
+
+function creditDeferred(r: PurchaseReceipt): boolean {
+  if (!isUncreditedReceipt(r)) return true;
+  if (!creditHandler || !(Number(r.coins) > 0)) return false;
+  updateReceipt(r.token, { credited: true }); // mark first: a crash can never pay twice
+  creditHandler(Number(r.coins), r.sku);
+  return true;
+}
+
+async function checkReceiptSignedOut(r: PurchaseReceipt): Promise<ApiResult> {
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), REQUEST_TIMEOUT_MS);
+  try {
+    const res = await fetch(`${CLOUD_API_BASE_URL}/api/purchases/check`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ sku: r.sku, originalJson: r.originalJson, signature: r.signature }),
+      signal: controller.signal,
+    });
+    return { status: res.status, body: (await res.json().catch(() => null)) as Record<string, unknown> | null };
+  } catch {
+    return { status: 0, body: null };
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+/**
+ * Asks the server about one fresh purchase before anything is credited.
+ * 'credit' → the caller adds the coins now (the receipt is marked credited / removed);
+ * 'reject' → nothing is added; 'defer' → the receipt stays queued uncredited (a later flush credits it).
+ */
+export async function confirmPurchaseReceipt(r: Omit<PurchaseReceipt, 'addedAt' | 'attempts'>): Promise<PurchaseCreditDecision> {
+  const full: PurchaseReceipt = { ...r, credited: false, addedAt: Date.now(), attempts: 0 };
+  queuePurchaseReceipt(full);
+  const jwt = await accessToken();
+  const payload = { sku: r.sku, originalJson: r.originalJson, signature: r.signature };
+  const { status, body } = jwt ? await postWorker('/api/purchases/verify', payload) : await checkReceiptSignedOut(full);
+  const decision = purchaseCreditDecision(jwt ? 'verify' : 'check', status, body as { ok?: boolean; final?: boolean; valid?: boolean } | null);
+  if (decision === 'reject') removeReceipt(r.token);
+  else if (decision === 'credit') {
+    if (jwt) removeReceipt(r.token); // verified and recorded in the ledger
+    else updateReceipt(r.token, { credited: true }); // still verified for an account after sign-in
+  }
+  return decision;
+}
+
 let flushingReceipts: Promise<number> | null = null;
-/** Verifies queued receipts (signed-in only). Returns how many are still pending. */
+/** Verifies queued receipts and credits deferred ones. Returns how many are still pending. */
 export function flushPurchaseReceipts(): Promise<number> {
   if (flushingReceipts) return flushingReceipts;
   flushingReceipts = (async () => {
-    let queue = readList<PurchaseReceipt>(RECEIPT_QUEUE_KEY);
-    for (const r of [...queue]) {
+    const signedIn = Boolean(await accessToken());
+    for (const r of [...readList<PurchaseReceipt>(RECEIPT_QUEUE_KEY)]) {
+      if (!signedIn) {
+        // signed out: only deferred purchases are checked (so their coins can be added)
+        if (!isUncreditedReceipt(r)) continue;
+        const { status, body } = await checkReceiptSignedOut(r);
+        const d = purchaseCreditDecision('check', status, body as { ok?: boolean; valid?: boolean } | null);
+        if (d === 'credit') creditDeferred(r);
+        else if (d === 'reject') removeReceipt(r.token);
+        else if (status === 0) break;
+        continue;
+      }
       const { status, body } = await postWorker('/api/purchases/verify', {
         sku: r.sku,
         originalJson: r.originalJson,
@@ -215,18 +291,26 @@ export function flushPurchaseReceipts(): Promise<number> {
       });
       if (status === 401) break; // signed out: keep everything for later
       const outcome = receiptOutcome(status, body as { ok?: boolean; final?: boolean } | null);
-      queue = readList<PurchaseReceipt>(RECEIPT_QUEUE_KEY);
       if (outcome === 'retry') {
-        queue = queue
-          .map((q) => (q.token === r.token ? { ...q, attempts: q.attempts + 1 } : q))
-          .filter((q) => q.attempts < RECEIPT_MAX_ATTEMPTS);
-        writeList(RECEIPT_QUEUE_KEY, queue);
+        if (isUncreditedReceipt(r)) {
+          updateReceipt(r.token, { attempts: r.attempts + 1 }); // never dropped while its coins are owed
+        } else {
+          writeList(
+            RECEIPT_QUEUE_KEY,
+            readList<PurchaseReceipt>(RECEIPT_QUEUE_KEY)
+              .map((q) => (q.token === r.token ? { ...q, attempts: q.attempts + 1 } : q))
+              .filter((q) => q.attempts < RECEIPT_MAX_ATTEMPTS || isUncreditedReceipt(q))
+          );
+        }
         if (status === 0) break; // offline: try again later
+      } else if (outcome === 'verified') {
+        if (creditDeferred(r)) removeReceipt(r.token);
       } else {
-        writeList(RECEIPT_QUEUE_KEY, queue.filter((q) => q.token !== r.token));
+        removeReceipt(r.token);
       }
     }
-    return readList<PurchaseReceipt>(RECEIPT_QUEUE_KEY).length;
+    // uncredited receipts do not hold back the cloud save (their coins are not in the balance yet)
+    return readList<PurchaseReceipt>(RECEIPT_QUEUE_KEY).filter((q) => !isUncreditedReceipt(q)).length;
   })().finally(() => {
     flushingReceipts = null;
   });

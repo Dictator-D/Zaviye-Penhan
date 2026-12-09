@@ -17,7 +17,8 @@ All player endpoints need the Supabase access token (`Authorization: Bearer …`
 | `POST /api/rewards/telegram/start` | player | one-time link code → `{botUrl, channelUrl}` |
 | `POST /api/rewards/telegram/claim` | player | `getChatMember` check → `zp_srv_channel_grant` |
 | `POST /api/telegram/webhook` | Telegram | `/start <code>` links the Telegram user (header `X-Telegram-Bot-Api-Secret-Token`) |
-| `POST /api/purchases/verify` `{sku, originalJson, signature}` | player | Myket RSA signature check → `zp_srv_record_purchase` |
+| `POST /api/purchases/verify` `{sku, originalJson, signature}` | player | Myket RSA signature check → `zp_srv_record_purchase`; a definitive rejection is flagged (`zp_srv_flag_receipt`) |
+| `POST /api/purchases/check` `{sku, originalJson, signature}` | anyone (per-IP limit) | signature / payload / not-yet-used check without a ledger write (signed-out players, `hardening/iap`) |
 | `POST /api/admin/gift-codes` | `X-Admin-Token` | create a gift code |
 | `POST /api/admin/telegram/setup` | `X-Admin-Token` | set webhook + channel/reward/enabled |
 
@@ -118,6 +119,10 @@ Who got it: `select * from public.channel_rewards order by created_at desc;`
 ---
 
 ## C. Server ledger & anti-cheat
+
+> **Updated 2026-12-09 (migration 006):** enforced saves now use a daily budget from the stored balance,
+> enforcement is sticky, forged receipts remove their pack from the next upload, legacy saves are capped at
+> ceiling + 25,000. See `docs/security-iap.md`; the lifetime ceiling below is still the outer bound.
 
 ### Ledger
 

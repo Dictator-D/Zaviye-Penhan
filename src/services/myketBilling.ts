@@ -69,6 +69,14 @@ export const MYKET_COIN_BUNDLES: readonly MyketCoinBundle[] = [
 export const MYKET_BROWSER_UNAVAILABLE_TOAST_FA =
   'خرید مستقیم سکه در نسخه اندروید مایکت فعال است';
 
+/** hardening/iap: the billing answer had no valid signed receipt — nothing is added. */
+export const MYKET_RECEIPT_INVALID_TOAST_FA =
+  'رسید این خرید از طرف مایکت تأیید نشد؛ سکه‌ای اضافه نشد. اگر مبلغی کم شده، از بخش پشتیبانی مایکت پیگیری کن.';
+
+/** hardening/iap: paid, but the server could not be reached yet — coins arrive after confirmation. */
+export const MYKET_RECEIPT_DEFERRED_TOAST_FA =
+  'پرداختت ثبت شد؛ سکه‌ها به‌محض تأیید سرور (با اتصال به اینترنت) به حسابت اضافه می‌شوند.';
+
 export const MYKET_PAYMENT_FAILED_TOAST_FA =
   'پرداخت تکمیل نشد یا توسط کاربر لغو گردید؛ هیچ مبلغی کسر نشده است.';
 

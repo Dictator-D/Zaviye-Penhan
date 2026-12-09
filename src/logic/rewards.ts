@@ -94,6 +94,13 @@ export interface PurchaseReceipt {
   token: string;
   addedAt: number;
   attempts: number;
+  /**
+   * hardening/iap: false = the coins of this purchase were NOT added locally yet (they are added only
+   * after the server accepted the receipt). Missing (1.3.0 queues) = already credited at purchase time.
+   */
+  credited?: boolean;
+  /** coins of the pack (from the app's fixed table, used when a deferred receipt is credited later) */
+  coins?: number;
 }
 
 export const RECEIPT_QUEUE_MAX = 50;
@@ -113,6 +120,34 @@ export function receiptOutcome(status: number, body: { ok?: boolean; final?: boo
   if (status === 200 && body?.ok) return 'verified';
   if (body?.final && (status === 400 || status === 409)) return 'rejected';
   return 'retry';
+}
+
+export type PurchaseCreditDecision = 'credit' | 'reject' | 'defer';
+
+/**
+ * hardening/iap: what to do with a fresh Myket purchase before any coin is added locally.
+ *  - signed in: POST /api/purchases/verify → ok (also duplicate) = credit; definitive rejection = reject
+ *  - signed out: POST /api/purchases/check → valid = credit; valid:false = reject
+ *  - no answer (offline, server trouble, rate limit): defer — the receipt stays queued and the coins are
+ *    added when a later flush gets a definitive "ok".
+ */
+export function purchaseCreditDecision(
+  mode: 'verify' | 'check',
+  status: number,
+  body: { ok?: boolean; final?: boolean; valid?: boolean } | null
+): PurchaseCreditDecision {
+  if (mode === 'verify') {
+    const o = receiptOutcome(status, body);
+    return o === 'verified' ? 'credit' : o === 'rejected' ? 'reject' : 'defer';
+  }
+  if (status === 200 && body?.ok && body.valid === true) return 'credit';
+  if (status === 200 && body?.ok && body.valid === false) return 'reject';
+  return 'defer';
+}
+
+/** A receipt whose coins still have to be added locally once the server accepts it. */
+export function isUncreditedReceipt(r: PurchaseReceipt): boolean {
+  return r.credited === false;
 }
 
 /* ----------------------------------------------------------------------------
