@@ -9,11 +9,16 @@ export const CLOUD_API_BASE_URL = 'https://zaviye-penhan-api.hh09981960321.worke
 
 /**
  * Supabase project (accounts via "Continue with Google" + cloud save + rewards).
- * The anon key is a public client key; all data is protected by row-level security.
+ * The client key is public by design; all data is protected by row-level security.
+ * Builds prefer the new publishable key (sb_publishable_..., build-time env
+ * VITE_SUPABASE_PUBLISHABLE_KEY) and fall back to the legacy JWT anon key
+ * (VITE_SUPABASE_ANON_KEY) when it is not set. See docs/key-rotation.md.
  */
+const viteEnv = ((import.meta as any).env ?? {}) as Record<string, string | undefined>;
+
 export const SUPABASE_CONFIG = {
   URL: 'https://upfacxrhhpjevcreuwft.supabase.co',
-  ANON_KEY: ((import.meta as any).env?.VITE_SUPABASE_ANON_KEY as string) || '',
+  ANON_KEY: (viteEnv.VITE_SUPABASE_PUBLISHABLE_KEY || '').trim() || (viteEnv.VITE_SUPABASE_ANON_KEY || '').trim(),
 } as const;
 
 export const CLOUD_CONFIG = {

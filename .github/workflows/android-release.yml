@@ -14,6 +14,9 @@ concurrency:
 
 jobs:
   build:
+    # Releases are published from main only (a manual run on another branch does nothing).
+    # Test APKs for branches: android-test-build.yml (artifact only, no release).
+    if: github.ref == 'refs/heads/main'
     runs-on: ubuntu-latest
     env:
       # Optional store / ad keys (leave unset until you have them; the app degrades gracefully)
@@ -74,8 +77,18 @@ jobs:
 
       - name: Build web assets
         env:
-          VITE_SUPABASE_ANON_KEY: ${{ secrets.SUPABASE_ANON_KEY }}
-        run: npm run build
+          # New publishable key (sb_publishable_...) is preferred. The legacy JWT anon key is
+          # passed to the build only when the publishable secret is missing. See docs/key-rotation.md.
+          VITE_SUPABASE_PUBLISHABLE_KEY: ${{ secrets.SUPABASE_PUBLISHABLE_KEY }}
+          LEGACY_SUPABASE_ANON_KEY: ${{ secrets.SUPABASE_ANON_KEY }}
+        run: |
+          if [ -n "$VITE_SUPABASE_PUBLISHABLE_KEY" ]; then
+            echo "Supabase client key: publishable"
+          else
+            echo "::warning::SUPABASE_PUBLISHABLE_KEY secret is not set; falling back to the legacy anon key"
+            export VITE_SUPABASE_ANON_KEY="$LEGACY_SUPABASE_ANON_KEY"
+          fi
+          npm run build
 
       - name: Sync Capacitor Android
         run: npx cap sync android

@@ -69,6 +69,14 @@ public class ZaviehNotificationWorker extends Worker {
                 .apply();
     }
 
+    static void setEnabled(Context c, boolean enabled) {
+        prefs(c).edit().putBoolean("notifications_enabled", enabled).apply();
+    }
+
+    static boolean isEnabled(Context c) {
+        return prefs(c).getBoolean("notifications_enabled", true);
+    }
+
     static void markActive(Context c) {
         prefs(c).edit().putLong("last_active_at", System.currentTimeMillis()).apply();
     }
@@ -155,6 +163,7 @@ public class ZaviehNotificationWorker extends Worker {
     }
 
     private static void notify(Context c, int id, String title, String body) {
+        if (!isEnabled(c)) return; // player turned notifications off in Settings
         if (Build.VERSION.SDK_INT >= 33
                 && ContextCompat.checkSelfPermission(c, Manifest.permission.POST_NOTIFICATIONS)
                 != PackageManager.PERMISSION_GRANTED) {

@@ -46,6 +46,8 @@ interface ShopTabProps {
   onOpenLuckyWheel: () => void;
   onPurchaseGear: (itemId: DetectiveGearItem['id']) => void;
   onPurchaseCoinBundle: (productKey: MyketProductKey) => void;
+  /** v1.3.0: gift code + Telegram reward cards, rendered after the referral card */
+  rewardsSlot?: React.ReactNode;
 }
 
 export const ShopTab: React.FC<ShopTabProps> = ({
@@ -59,6 +61,7 @@ export const ShopTab: React.FC<ShopTabProps> = ({
   onOpenLuckyWheel,
   onPurchaseGear,
   onPurchaseCoinBundle,
+  rewardsSlot,
 }) => {
   const [codeInput, setCodeInput] = useState('');
   const [feedback, setFeedback] = useState<{ ok: boolean; text: string } | null>(null);
@@ -520,6 +523,8 @@ export const ShopTab: React.FC<ShopTabProps> = ({
           )}
         </form>
       </section>
+
+      {rewardsSlot}
     </div>
   );
 };

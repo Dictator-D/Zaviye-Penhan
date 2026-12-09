@@ -1,0 +1,122 @@
+name: Android Test Build (signed APK artifact, no release)
+
+# Builds a signed test APK from feature branches for real-device testing.
+# - never creates a GitHub Release or tag, never touches main
+# - same release signing key, so it installs over the Myket / GitHub 1.2.0 install
+# - versionCode is NOT changed; versionName gets a "-test" suffix (runner copy only, not committed)
+# - output: workflow artifact only (14 days)
+
+on:
+  push:
+    branches: ['feature/**']
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: android-test-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build:
+    # Release builds belong to android-release.yml (main only).
+    if: github.ref != 'refs/heads/main'
+    runs-on: ubuntu-latest
+    env:
+      MYKET_RSA_PUBLIC_KEY: ${{ secrets.MYKET_RSA_PUBLIC_KEY }}
+      TAPSELL_APP_KEY: ${{ secrets.TAPSELL_APP_KEY }}
+      TAPSELL_REWARDED_ZONE_ID: ${{ secrets.TAPSELL_REWARDED_ZONE_ID }}
+      TAPSELL_INTERSTITIAL_ZONE_ID: ${{ secrets.TAPSELL_INTERSTITIAL_ZONE_ID }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup Node
+        uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+          cache: npm
+
+      - name: Setup JDK 21
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '21'
+          cache: gradle
+
+      - name: Restore release keystore from GitHub Secrets
+        env:
+          ZAVIYE_KEYSTORE_BASE64: ${{ secrets.ZAVIYE_KEYSTORE_BASE64 }}
+          ZAVIYE_STORE_PASSWORD: ${{ secrets.ZAVIYE_STORE_PASSWORD }}
+          ZAVIYE_KEY_PASSWORD: ${{ secrets.ZAVIYE_KEY_PASSWORD }}
+          ZAVIYE_KEY_ALIAS: ${{ secrets.ZAVIYE_KEY_ALIAS }}
+        run: |
+          for v in ZAVIYE_KEYSTORE_BASE64 ZAVIYE_STORE_PASSWORD ZAVIYE_KEY_PASSWORD ZAVIYE_KEY_ALIAS; do
+            if [ -z "${!v}" ]; then echo "::error::Missing GitHub secret $v"; exit 1; fi
+          done
+          CLEAN=$(printf '%s' "$ZAVIYE_KEYSTORE_BASE64" | tr -d ' \r\n\t')
+          printf '%s' "$CLEAN" | base64 -d > "$RUNNER_TEMP/zaviye-release.jks" || { echo "::error::ZAVIYE_KEYSTORE_BASE64 is not valid base64"; exit 1; }
+          keytool -list -keystore "$RUNNER_TEMP/zaviye-release.jks" -storetype PKCS12 -storepass "$ZAVIYE_STORE_PASSWORD" -alias "$ZAVIYE_KEY_ALIAS" >/dev/null || { echo "::error::Keystore password or alias secret is wrong"; exit 1; }
+          {
+            echo "storeFile=$RUNNER_TEMP/zaviye-release.jks"
+            echo "storePassword=$ZAVIYE_STORE_PASSWORD"
+            echo "keyAlias=$ZAVIYE_KEY_ALIAS"
+            echo "keyPassword=$ZAVIYE_KEY_PASSWORD"
+          } > android/keystore.properties
+
+      - name: Mark version as test build (versionCode unchanged)
+        id: ver
+        run: |
+          BASE=$(grep -m1 'versionName' android/app/build.gradle | sed -E 's/.*"([^"]+)".*/\1/')
+          CODE=$(grep -m1 'versionCode' android/app/build.gradle | sed -E 's/[^0-9]*([0-9]+).*/\1/')
+          V="${BASE}-test"
+          sed -i -E "s/versionName \"[^\"]+\"/versionName \"${V}\"/" android/app/build.gradle
+          echo "version=$V" >> "$GITHUB_OUTPUT"
+          echo "Test build: versionName $V, versionCode $CODE"
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Unit tests
+        run: npm test
+
+      - name: Build web assets
+        env:
+          VITE_SUPABASE_PUBLISHABLE_KEY: ${{ secrets.SUPABASE_PUBLISHABLE_KEY }}
+          LEGACY_SUPABASE_ANON_KEY: ${{ secrets.SUPABASE_ANON_KEY }}
+        run: |
+          if [ -n "$VITE_SUPABASE_PUBLISHABLE_KEY" ]; then
+            echo "Supabase client key: publishable"
+          else
+            echo "::warning::SUPABASE_PUBLISHABLE_KEY secret is not set; falling back to the legacy anon key"
+            export VITE_SUPABASE_ANON_KEY="$LEGACY_SUPABASE_ANON_KEY"
+          fi
+          npm run build
+
+      - name: Sync Capacitor Android
+        run: npx cap sync android
+
+      - name: Build signed APK
+        working-directory: android
+        run: |
+          chmod +x gradlew
+          ./gradlew assembleRelease --no-daemon --stacktrace
+
+      - name: Verify signature
+        run: |
+          APKSIGNER=$(ls -d $ANDROID_HOME/build-tools/*/ | sort -V | tail -1)apksigner
+          "$APKSIGNER" verify --print-certs android/app/build/outputs/apk/release/app-release.apk | head -5
+
+      - name: Collect output
+        run: |
+          mkdir -p out
+          cp android/app/build/outputs/apk/release/app-release.apk "out/zaviye-penhan-${{ steps.ver.outputs.version }}.apk"
+          rm -f android/keystore.properties "$RUNNER_TEMP/zaviye-release.jks"
+
+      - name: Upload workflow artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: zaviye-penhan-${{ steps.ver.outputs.version }}
+          path: out/
+          retention-days: 14

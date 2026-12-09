@@ -18,6 +18,7 @@ import {
   CheckIcon,
   ChevronDownIcon,
   ClapperboardIcon,
+  ChevronLeftIcon,
   CloseIcon,
   CloudShieldIcon,
   DetectiveAvatarIcon,
@@ -210,6 +211,7 @@ interface ProfileSettingsModalProps {
   onChangeAiMode: (mode: AiMode) => void;
   onChangeAudio: (next: AudioSettings) => void;
   onOpenTutorial: () => void;
+  onOpenSettings: () => void;
   onResetProgress: () => void;
   onClose: () => void;
 }
@@ -237,6 +239,7 @@ export const ProfileSettingsModal: React.FC<ProfileSettingsModalProps> = ({
   onChangeAiMode,
   onChangeAudio,
   onOpenTutorial,
+  onOpenSettings,
   onResetProgress,
   onClose,
 }) => {
@@ -456,54 +459,24 @@ export const ProfileSettingsModal: React.FC<ProfileSettingsModalProps> = ({
             <span>مشاهده مجدد راهنمای بازی</span>
           </button>
 
-          {/* Audio Controls */}
-          <div className="space-y-2.5">
-            <div className="flex items-center gap-2 text-xs font-black text-[#F8FAFC]">
+          {/* Settings entry (sound, music, notifications, motion, about) */}
+          <button
+            type="button"
+            data-testid="profile-open-settings"
+            onClick={() => {
+              soundEngine.playClick();
+              onOpenSettings();
+            }}
+            className="w-full min-h-[46px] rounded-[16px] bg-[#1D273D] border border-[#263450] px-3.5 py-2 flex items-center justify-between gap-2 cursor-pointer"
+          >
+            <span className="flex items-center gap-2 min-w-0">
               <SoundIcon size={16} muted={state.audio.masterMuted} className="text-[#14B8A6]" />
-              <span>تنظیمات صوتی</span>
-            </div>
-
-            {[
-              {
-                key: 'musicEnabled' as const,
-                label: 'موسیقی اتمسفریک و خش وینیل',
-                value: state.audio.musicEnabled && !state.audio.masterMuted,
-              },
-              {
-                key: 'sfxEnabled' as const,
-                label: 'افکت‌های صوتی (مهر، سکه، لامپ)',
-                value: state.audio.sfxEnabled && !state.audio.masterMuted,
-              },
-            ].map((item) => (
-              <button
-                key={item.key}
-                type="button"
-                onClick={() => {
-                  const next: AudioSettings = {
-                    ...state.audio,
-                    masterMuted: false,
-                    [item.key]: !state.audio[item.key],
-                  };
-                  onChangeAudio(next);
-                  soundEngine.playClick();
-                }}
-                className="w-full min-h-[46px] rounded-[16px] bg-[#1D273D] border border-[#263450] px-3.5 py-2 flex items-center justify-between gap-2 cursor-pointer"
-              >
-                <span className="text-xs font-bold text-[#F8FAFC] text-right leading-snug">
-                  {item.label}
-                </span>
-                <span
-                  className={`px-3 py-1 rounded-full text-[11px] font-black shrink-0 leading-none ${
-                    item.value
-                      ? 'bg-[#14B8A6] text-[#0B101B]'
-                      : 'bg-[#151D2E] text-[#94A3B8]'
-                  }`}
-                >
-                  {item.value ? 'روشن' : 'خاموش'}
-                </span>
-              </button>
-            ))}
-          </div>
+              <span className="text-xs font-bold text-[#F8FAFC] text-right leading-snug">
+                تنظیمات صدا، موسیقی و اعلان‌ها
+              </span>
+            </span>
+            <ChevronLeftIcon size={16} className="text-[#64748B]" />
+          </button>
 
           {/* AI Engine Mode (Intact & Working) */}
           <div className="space-y-2.5 pt-2 border-t border-[#263450]">

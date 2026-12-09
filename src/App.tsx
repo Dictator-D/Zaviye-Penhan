@@ -20,6 +20,7 @@ import {
   toPersianDigits,
   validateReferralCode,
 } from './logic/gameRules';
+import { applyHintPurchase } from './logic/caseHints';
 import {
   LUCKY_WHEEL_COOLDOWN_MS,
   LUCKY_WHEEL_INSTANT_SPIN_COST,
@@ -61,6 +62,24 @@ import {
   type AccountAuthResult,
   type CloudAccountSession,
 } from './services/cloudAccount';
+import {
+  adQuotaAllows,
+  cachedRewardConfig,
+  claimTelegramReward,
+  clearSpendQueue,
+  fetchRewardConfig,
+  fetchTelegramRewarded,
+  flushPurchaseReceipts,
+  queuePurchaseReceipt,
+  recordCoinSpend,
+  redeemGiftCode,
+  reportAdReward,
+  startTelegramLink,
+  type RewardConfig,
+} from './services/rewardsApi';
+import { adoptServerClamp, classifyRedeemCode, isSafeTelegramUrl } from './logic/rewards';
+import { RewardsCard } from './components/RewardsCard';
+import { openStorePage } from './native/androidBridges';
 import type {
   AiMode,
   AudioSettings,
@@ -70,6 +89,17 @@ import type {
   VerdictType,
 } from './types/game';
 import { soundEngine } from './audio/soundEngine';
+import {
+  READING_DUCK_LEVEL,
+  loadDeviceSettings,
+  saveDeviceSettings,
+  type DeviceSettings,
+} from './logic/settings';
+import { getNativeAppVersion, setNativeNotificationsEnabled } from './native/androidBridges';
+import { SettingsTab } from './components/SettingsTab';
+import { MotionPreferenceProvider } from './components/MotionPreference';
+import { ForceUpdateModal } from './components/ForceUpdateModal';
+import { useAppVersionGate } from './components/useAppVersionGate';
 import { IntroScreen } from './components/IntroScreen';
 import { TopHud } from './components/TactileUI';
 import { CoinFlyOverlay, type CoinBurstEvent } from './components/CoinFlyOverlay';
@@ -77,7 +107,20 @@ import { BottomNav } from './components/BottomNav';
 import { HomeTab } from './components/HomeTab';
 import { StagesTab } from './components/StagesTab';
 import { ShopTab } from './components/ShopTab';
-import { ActiveCaseScreen, type CaseSolveSummary } from './components/ActiveCaseScreen';
+import {
+  ActiveCaseScreen,
+  type CaseSolveSummary,
+  type RecordQuestionMeta,
+} from './components/ActiveCaseScreen';
+import { appendQuestionTurn, makeFeedId } from './logic/chatFeed';
+import {
+  markInboxRead,
+  unreadCount,
+  useInboxState,
+  useInboxSync,
+  type InboxNotification,
+} from './services/notificationInbox';
+import { InboxBell, InboxPanel, InboxPreview } from './components/NotificationInbox';
 import { LuckyWheelModal, type WheelSpinMode } from './components/LuckyWheelModal';
 import { AccountModal } from './components/AccountModal';
 import { SaveRewardHintBanner } from './components/SaveRewardHintBanner';
@@ -98,11 +141,12 @@ import {
   type RewardVideoConfig,
 } from './components/Overlays';
 
-// Matches visual RTL dock order: Right (stages=0), Center (home=1), Left (shop=2)
+// Matches visual RTL dock order, right to left: stages=0, home=1, shop=2, settings=3
 const TAB_ORDER: Record<MainTab, number> = {
   stages: 0,
   home: 1,
   shop: 2,
+  settings: 3,
 };
 
 export default function App() {
@@ -128,6 +172,11 @@ export default function App() {
   const [openCaseId, setOpenCaseId] = useState<number | null>(null);
   const [tutorialOpen, setTutorialOpen] = useState(false);
   const [profileModalOpen, setProfileModalOpen] = useState(false);
+  const [deviceSettings, setDeviceSettings] = useState<DeviceSettings>(() => loadDeviceSettings());
+  const [appVersion, setAppVersion] = useState<string>(() =>
+    typeof __APP_VERSION__ === 'string' ? __APP_VERSION__ : ''
+  );
+  const updateGate = useAppVersionGate();
   const [dailyStreakModalOpen, setDailyStreakModalOpen] = useState(false);
   const [luckyWheelOpen, setLuckyWheelOpen] = useState(false);
   const [videoSpinTriggerKey, setVideoSpinTriggerKey] = useState(0);
@@ -142,6 +191,8 @@ export default function App() {
     loadAccountSession()
   );
   const [accountModalMode, setAccountModalMode] = useState<'register' | 'login' | null>(null);
+  const [rewardConfig, setRewardConfig] = useState<RewardConfig>(() => cachedRewardConfig());
+  const [telegramClaimed, setTelegramClaimed] = useState(false);
   const [cloudSyncing, setCloudSyncing] = useState(false);
   const [toast, setToast] = useState<{
     message: string;
@@ -252,11 +303,38 @@ export default function App() {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [accountSession?.userId]);
 
+  /** The server clamped a tampered / impossible balance: apply the same cut locally (never negative). */
+  const applyServerClamp = useCallback((uploaded?: number, server?: number) => {
+    if (typeof uploaded !== 'number' || typeof server !== 'number' || server >= uploaded) return;
+    setState((prev) => ({ ...prev, coins: adoptServerClamp(prev.coins, uploaded, server) }));
+  }, []);
+
+  // v1.3.0: reward config (Telegram channel card on/off) + pending Myket receipts
+  useEffect(() => {
+    fetchRewardConfig().then(setRewardConfig).catch(() => {});
+  }, []);
+  useEffect(() => {
+    if (!accountSession) return;
+    flushPurchaseReceipts().catch(() => {});
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [accountSession?.userId]);
+  useEffect(() => {
+    if (!accountSession || !rewardConfig.telegram.enabled) return;
+    fetchTelegramRewarded().then((done) => {
+      if (done) setTelegramClaimed(true);
+    });
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [accountSession?.userId, rewardConfig.telegram.enabled]);
+
   // Background debounced cloud sync whenever a player is signed in
   useEffect(() => {
     if (!accountSession) return;
     const t = window.setTimeout(() => {
-      syncCloudProgress(accountSession, state).catch(() => {});
+      syncCloudProgress(accountSession, state)
+        .then((res) => {
+          if (res.ok) applyServerClamp(res.uploadedCoins, res.serverCoins);
+        })
+        .catch(() => {});
     }, 1200);
     return () => clearTimeout(t);
   }, [
@@ -361,6 +439,64 @@ export default function App() {
   useEffect(() => {
     soundEngine.updateSettings(state.audio);
   }, [state.audio]);
+
+  /* ==================== SETTINGS (device preferences) ==================== */
+  const updateDeviceSettings = useCallback((patch: Partial<DeviceSettings>) => {
+    setDeviceSettings((prev) => ({ ...prev, ...patch }));
+  }, []);
+
+  useEffect(() => {
+    saveDeviceSettings(deviceSettings);
+    soundEngine.setMusicVolume(deviceSettings.musicVolume);
+  }, [deviceSettings]);
+
+  useEffect(() => {
+    if (deviceSettings.reduceMotion) document.documentElement.dataset.reduceMotion = '1';
+    else delete document.documentElement.dataset.reduceMotion;
+  }, [deviceSettings.reduceMotion]);
+
+  const phoneNotificationsMounted = useRef(false);
+  useEffect(() => {
+    // the native bridge mirrors the stored choice at launch; only push real changes here
+    if (!phoneNotificationsMounted.current) {
+      phoneNotificationsMounted.current = true;
+      return;
+    }
+    setNativeNotificationsEnabled(deviceSettings.phoneNotifications).catch(() => {});
+  }, [deviceSettings.phoneNotifications]);
+
+  useEffect(() => {
+    getNativeAppVersion().then((v) => {
+      if (v) setAppVersion(v);
+    });
+  }, []);
+
+  // Music: quieter while a case is being read (if enabled in Settings)
+  useEffect(() => {
+    soundEngine.setMusicDuck(openCaseId !== null && deviceSettings.duckMusicWhileReading ? READING_DUCK_LEVEL : 1);
+  }, [openCaseId, deviceSettings.duckMusicWhileReading]);
+
+  // Music: pause while the app is in the background, resume when it comes back
+  useEffect(() => {
+    const onVisibility = () => soundEngine.setMusicPaused('background', document.hidden);
+    document.addEventListener('visibilitychange', onVisibility);
+    let removeAppState: (() => void) | null = null;
+    let cancelled = false;
+    import('@capacitor/core').then(async ({ Capacitor }) => {
+      if (!Capacitor.isNativePlatform() || cancelled) return;
+      const { App: CapApp } = await import('@capacitor/app');
+      const handle = await CapApp.addListener('appStateChange', ({ isActive }) => {
+        soundEngine.setMusicPaused('background', !isActive);
+      });
+      if (cancelled) handle.remove();
+      else removeAppState = () => handle.remove();
+    }).catch(() => {});
+    return () => {
+      cancelled = true;
+      document.removeEventListener('visibilitychange', onVisibility);
+      removeAppState?.();
+    };
+  }, []);
 
   // Mirror state machine to document.body.dataset.state
   useEffect(() => {
@@ -531,9 +667,24 @@ export default function App() {
             title: 'شارژ کامل ۵ لامپ تمرکز',
           };
 
+    const coinBearing = kind === 'daily_ad' || kind === 'double_chest';
+    if (accountSession && coinBearing) {
+      setAdLoadingPlacement(placement);
+      const allowed = await adQuotaAllows(placement);
+      if (!allowed) {
+        setAdLoadingPlacement(null);
+        soundEngine.playWrongBuzz();
+        showToastMessage('سقف ویدیوهای جایزه‌دار امروز پر شده؛ فردا دوباره سر بزن.');
+        return;
+      }
+    }
+
     setAdLoadingPlacement(placement);
     const outcome = await requestRewardedAd(placement, { simulateFailure: simulateAdFailure });
     setAdLoadingPlacement(null);
+    if (accountSession && coinBearing && outcome.action === 'completed_native') {
+      reportAdReward(placement, cfg.rewardCoins).catch(() => {});
+    }
 
     if (outcome.action === 'failed') {
       soundEngine.playWrongBuzz();
@@ -594,6 +745,7 @@ export default function App() {
         showToastMessage(`سکه کافی نداری! برای چرخش فوری به ۱۵۰ سکه نیاز است.`);
         return false;
       }
+      noteSpend(LUCKY_WHEEL_INSTANT_SPIN_COST, 'wheel_spin');
       setState((prev) => ({
         ...prev,
         coins: Math.max(0, prev.coins - LUCKY_WHEEL_INSTANT_SPIN_COST),
@@ -676,6 +828,10 @@ export default function App() {
     code: string
   ): Promise<{ ok: boolean; message: string }> => {
     const cleaned = code.trim().toUpperCase();
+    // v1.3.0: long codes (ZP-XXXX-…) are server gift codes, even when typed into this box.
+    if (classifyRedeemCode(cleaned, VALID_GIFT_REFERRAL_CODES) === 'gift') {
+      return handleRedeemGiftCode(cleaned);
+    }
     // Static promo gift codes stay local (one use per player state).
     if (VALID_GIFT_REFERRAL_CODES[cleaned]) {
       const res = validateReferralCode(cleaned, state);
@@ -724,6 +880,64 @@ export default function App() {
     };
   };
 
+  /* ==================== v1.3.0 SERVER GIFT CODES & TELEGRAM CHANNEL REWARD ==================== */
+
+  const handleRedeemGiftCode = async (code: string): Promise<{ ok: boolean; message: string }> => {
+    if (!code.trim()) return { ok: false, message: 'لطفاً کد هدیه را وارد کن.' };
+    if (!accountSession) {
+      return { ok: false, message: 'برای ثبت کد هدیه اول از تنظیمات با حساب گوگل وارد شو.' };
+    }
+    const res = await redeemGiftCode(code);
+    if (!res.ok) return { ok: false, message: res.message };
+    // coins arrive through the one-time server claim (a retry can never pay twice)
+    await collectServerRewards('gift');
+    return {
+      ok: true,
+      message: res.duplicate
+        ? 'این کد قبلاً برای حسابت ثبت شده بود؛ سکه‌اش را گرفته‌ای.'
+        : `کد هدیه ثبت شد و ${toPersianDigits(res.reward)} سکه اضافه گردید!`,
+    };
+  };
+
+  const openTelegramUrl = (url: string) => {
+    if (!isSafeTelegramUrl(url)) return;
+    const m = url.match(/^https:\/\/t\.me\/([A-Za-z0-9_]+)(?:\?start=(zp[0-9a-f]{24}))?$/);
+    const deepLink = m ? `tg://resolve?domain=${m[1]}${m[2] ? `&start=${m[2]}` : ''}` : url;
+    openStorePage(deepLink, url).catch(() => {});
+  };
+
+  const handleJoinTelegramChannel = () => {
+    const channel = rewardConfig.telegram.channel;
+    if (!rewardConfig.telegram.enabled || !channel) return;
+    openTelegramUrl(`https://t.me/${channel}`);
+  };
+
+  const handleClaimTelegramReward = async (): Promise<{ ok: boolean; message: string }> => {
+    if (!accountSession) {
+      return { ok: false, message: 'برای گرفتن جایزه کانال اول از تنظیمات با حساب گوگل وارد شو.' };
+    }
+    const res = await claimTelegramReward();
+    if (res.ok) {
+      setTelegramClaimed(true);
+      if (res.duplicate) return { ok: true, message: 'جایزه عضویت این حساب قبلاً پرداخت شده است.' };
+      await collectServerRewards('telegram');
+      return { ok: true, message: `جایزه عضویت کانال (${toPersianDigits(res.reward)} سکه) واریز شد!` };
+    }
+    if (res.error === 'tg_already_used' || res.error === 'already_claimed') setTelegramClaimed(true);
+    if (res.error !== 'not_linked') return { ok: false, message: res.message };
+    // first time: link this Telegram account through the bot (one-time code, 20 minutes)
+    const link = await startTelegramLink();
+    if (!link.ok) {
+      if (link.error === 'already_claimed') setTelegramClaimed(true);
+      return { ok: false, message: link.message };
+    }
+    openTelegramUrl(link.botUrl);
+    return {
+      ok: true,
+      message: 'ربات تلگرام باز شد؛ آن‌جا «Start» را بزن، بعد به بازی برگرد و دوباره «دریافت جایزه» را بزن.',
+    };
+  };
+
   const handleSimulateInviteShare = () => {
     if (!accountSession?.inviteCode) {
       setAccountModalMode('register');
@@ -748,6 +962,7 @@ export default function App() {
     }
 
     const item = verdict.item;
+    noteSpend(item.coinPrice, `gear:${item.id}`);
     setState((prev) => ({
       ...prev,
       coins: Math.max(0, prev.coins - item.coinPrice),
@@ -817,6 +1032,12 @@ export default function App() {
       return;
     }
 
+    // v1.3.0: the signed receipt is verified again on the server (ledger credit, unique token).
+    if (outcome.status === 'verified' && outcome.receipt) {
+      queuePurchaseReceipt(outcome.receipt);
+      if (accountSession) flushPurchaseReceipts().catch(() => {});
+    }
+
     // Verified payment confirmation ONLY -> grant coins + Fireworks & Thank-You Modal
     setState((prev) => ({
       ...prev,
@@ -840,7 +1061,7 @@ export default function App() {
 
   /** Claims server-side rewards (account bonus, referral bonuses) exactly once and adds them. */
   const collectServerRewards = useCallback(
-    async (context: 'login' | 'referral' | 'background') => {
+    async (context: 'login' | 'referral' | 'background' | 'gift' | 'telegram') => {
       const claim = await claimServerCoinGrants();
       if (!claim) return;
       setState((prev) => ({
@@ -872,6 +1093,10 @@ export default function App() {
               sourceLabel:
                 context === 'referral'
                   ? 'جایزه کد دعوت دوستت واریز شد!'
+                  : context === 'gift'
+                  ? 'کد هدیه ثبت شد و سکه‌هایش واریز شد!'
+                  : context === 'telegram'
+                  ? 'جایزه عضویت در کانال تلگرام واریز شد!'
                   : 'جایزه دعوت دوستانت واریز شد!',
             }),
         boxKind: 'gift',
@@ -905,8 +1130,9 @@ export default function App() {
   const handleSyncCloudNow = async () => {
     if (!accountSession || cloudSyncing) return;
     setCloudSyncing(true);
-    const res = await syncCloudProgress(accountSession, state);
+    const res = await syncCloudProgress(accountSession, state, { force: true });
     setCloudSyncing(false);
+    if (res.ok) applyServerClamp(res.uploadedCoins, res.serverCoins);
 
     if (res.ok) {
       setAccountSession((prev) => (prev ? { ...prev, lastSyncedAt: res.syncedAt } : null));
@@ -920,9 +1146,67 @@ export default function App() {
 
   const handleLogoutAccount = () => {
     logoutCloudAccount().catch(() => {});
+    clearSpendQueue();
+    setTelegramClaimed(false);
     setAccountSession(null);
     showToastMessage('از حساب کاربری خارج شدی؛ پیشرفت محلی تو همچنان محفوظ است.');
   };
+
+  /* ==================== NOTIFICATION INBOX ==================== */
+
+  const inboxState = useInboxState();
+  const inboxUnread = unreadCount(inboxState);
+  const [inboxOpen, setInboxOpen] = useState(false);
+  const [inboxPreview, setInboxPreview] = useState<InboxNotification | null>(null);
+  const inboxUserId = accountSession?.userId ?? null;
+  const [pendingCoinClaim, setPendingCoinClaim] = useState(false);
+
+  const inboxPreviewEnabledRef = useRef(deviceSettings.inboxPreview);
+  inboxPreviewEnabledRef.current = deviceSettings.inboxPreview;
+
+  // Music: silent while the (browser preview) rewarded video overlay is on screen
+  useEffect(() => {
+    soundEngine.setMusicPaused('preview_ad', videoOverlay !== null);
+  }, [videoOverlay]);
+
+  const handleFreshNotifications = useCallback(
+    (fresh: InboxNotification[]) => {
+      const newest = [...fresh].sort((a, b) => Date.parse(b.createdAt) - Date.parse(a.createdAt))[0];
+      if (newest && inboxPreviewEnabledRef.current) setInboxPreview(newest);
+      // a server coin grant arrived while playing: collect it (outside a case, see effect below)
+      if (accountSession && fresh.some((n) => n.kind === 'coin')) setPendingCoinClaim(true);
+    },
+    [accountSession]
+  );
+
+  useInboxSync(inboxUserId, !showIntro, handleFreshNotifications);
+
+  useEffect(() => {
+    if (openCaseId !== null || !pendingCoinClaim || !accountSession) return;
+    setPendingCoinClaim(false);
+    collectServerRewards('background').catch(() => {});
+  }, [openCaseId, accountSession, pendingCoinClaim, collectServerRewards]);
+
+  const openInbox = useCallback(() => {
+    setInboxPreview(null);
+    setInboxOpen(true);
+  }, []);
+  const dismissInboxPreview = useCallback(() => setInboxPreview(null), []);
+  const closeInbox = useCallback(() => {
+    setInboxOpen(false);
+    markInboxRead('all', inboxUserId);
+  }, [inboxUserId]);
+  const markAllInboxRead = useCallback(() => markInboxRead('all', inboxUserId), [inboxUserId]);
+  const handleInboxItemTap = useCallback(
+    (item: InboxNotification) => {
+      markInboxRead([item.id], inboxUserId);
+      if (item.kind === 'case') {
+        setInboxOpen(false);
+        handleSelectTab('stages');
+      }
+    },
+    [inboxUserId, handleSelectTab]
+  );
 
   /* ==================== CASE GAMEPLAY HANDLERS ==================== */
 
@@ -931,39 +1215,34 @@ export default function App() {
     question: string,
     verdict: VerdictType,
     hint: string | undefined,
-    source: 'gemini' | 'offline'
+    source: 'gemini' | 'offline',
+    meta?: RecordQuestionMeta
   ) => {
     const caseObj = allCases.find((c) => c.id === caseId);
     if (!caseObj) return;
 
     setState((prev) => {
       const current = prev.cases[caseId] ?? createInitialCaseProgress(caseId);
-      const nextCount = Math.min(caseObj.maxQuestions, current.questionsUsed + 1);
+      // idempotent: the same message id is never recorded (or counted) twice
+      const next = appendQuestionTurn(current, caseObj.maxQuestions, {
+        question,
+        verdict,
+        hint,
+        source,
+        ...meta,
+      });
+      if (next === current) return prev;
       return {
         ...prev,
         activeCaseId: caseId,
-        cases: {
-          ...prev.cases,
-          [caseId]: {
-            ...current,
-            questionsUsed: nextCount,
-            feed: [
-              ...current.feed,
-              {
-                id: `qa-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
-                kind: 'qa',
-                question,
-                verdict,
-                hint,
-                questionNumber: nextCount,
-                maxQuestions: caseObj.maxQuestions,
-                source,
-              },
-            ],
-          },
-        },
+        cases: { ...prev.cases, [caseId]: next },
       };
     });
+  };
+
+  /** v1.3.0 anti-cheat: signed-in players report local coin spends to the server ledger. */
+  const noteSpend = (amount: number, reason: string) => {
+    if (accountSession && amount > 0) recordCoinSpend(amount, reason);
   };
 
   const handleUnlockClue = (
@@ -974,6 +1253,8 @@ export default function App() {
   ): boolean => {
     const canUseFreeVoucher = state.freeClueVouchers > 0;
     if (!canUseFreeVoucher && state.coins < cost) return false;
+    const alreadyUnlocked = (state.cases[caseId]?.unlockedClues ?? []).includes(clueIndex);
+    if (!canUseFreeVoucher && !alreadyUnlocked) noteSpend(cost, 'clue');
 
     setState((prev) => {
       const useVoucher = prev.freeClueVouchers > 0;
@@ -992,7 +1273,7 @@ export default function App() {
             feed: [
               ...current.feed,
               {
-                id: `clue-${caseId}-${clueIndex}-${Date.now()}`,
+                id: `clue-${caseId}-${clueIndex}-${makeFeedId('clue').slice(5)}`,
                 kind: 'clue',
                 clueIndex,
                 text,
@@ -1024,11 +1305,12 @@ export default function App() {
             feed: [
               ...current.feed,
               {
-                id: `wrong-${Date.now()}`,
+                id: makeFeedId('wrong'),
                 kind: 'wrong_answer',
                 attempt,
                 feedback,
                 remainingHearts: nextHearts,
+                createdAt: Date.now(),
               },
             ],
           },
@@ -1155,6 +1437,7 @@ export default function App() {
       allCases
     );
 
+    noteSpend(cost, 'solve');
     setState((prev) => ({
       ...prev,
       coins: Math.max(0, prev.coins - cost) + rewards.coins,
@@ -1199,14 +1482,30 @@ export default function App() {
             xpEarned: existing?.xpEarned ?? 0,
             wrongAttempts: 0,
             clearedViaSolution: false,
+            // bought targeted hints stay bought on replay (never charged twice)
+            boughtHints: existing?.boughtHints,
           },
         },
       };
     });
   };
 
+  const handleBuyHint = (caseId: number, hintId: string): boolean => {
+    const caseObj = allCases.find((c) => c.id === caseId);
+    if (!caseObj) return false;
+    const check = applyHintPurchase(state, caseObj, hintId);
+    if (!check.ok) return check.reason === 'already_bought';
+    noteSpend(check.charged, 'hint');
+    setState((prev) => {
+      const res = applyHintPurchase(prev, caseObj, hintId);
+      return res.ok ? res.state : prev;
+    });
+    return true;
+  };
+
   const handleRecoverHeartsWithCoins = (): boolean => {
     if (state.coins < HEART_RECOVERY_COIN_COST) return false;
+    noteSpend(HEART_RECOVERY_COIN_COST, 'focus');
     setState((prev) => ({
       ...prev,
       coins: prev.coins - HEART_RECOVERY_COIN_COST,
@@ -1285,6 +1584,7 @@ export default function App() {
     openCaseId != null ? allCases.find((c) => c.id === openCaseId) ?? null : null;
 
   return (
+    <MotionPreferenceProvider reduceMotion={deviceSettings.reduceMotion}>
     <div
       onPointerDown={handleFirstInteraction}
       className="min-h-[100dvh] w-full bg-[#060911] flex items-center justify-center sm:py-4"
@@ -1329,6 +1629,7 @@ export default function App() {
                 }}
                 onRecordQuestion={handleRecordQuestion}
                 onUnlockClue={handleUnlockClue}
+                onBuyHint={handleBuyHint}
                 onRecordWrongVerdict={handleRecordWrongVerdict}
                 onSolveCase={handleSolveCase}
                 onInstantSolveCase={handleInstantSolveCase}
@@ -1370,6 +1671,22 @@ export default function App() {
                     setProfileModalOpen(true);
                   }
                 }}
+                inboxSlot={<InboxBell unread={inboxUnread} onOpen={openInbox} />}
+              />
+
+              {/* Notification preview (compact, auto-hides) + full inbox panel */}
+              <InboxPreview
+                item={inboxOpen ? null : inboxPreview}
+                onOpen={openInbox}
+                onDismiss={dismissInboxPreview}
+              />
+              <InboxPanel
+                open={inboxOpen}
+                items={inboxState.items}
+                unread={inboxUnread}
+                onClose={closeInbox}
+                onMarkAllRead={markAllInboxRead}
+                onItemTap={handleInboxItemTap}
               />
 
               {/* SMOOTH DIRECTIONAL SLIDE TAB TRANSITION */}
@@ -1424,6 +1741,20 @@ export default function App() {
                     />
                   )}
 
+                  {activeTab === 'settings' && (
+                    <SettingsTab
+                      audio={state.audio}
+                      device={deviceSettings}
+                      accountSession={accountSession}
+                      appVersion={appVersion}
+                      onChangeAudio={(audio: AudioSettings) => setState((prev) => ({ ...prev, audio }))}
+                      onChangeDevice={updateDeviceSettings}
+                      onOpenAccount={() => setAccountModalMode('register')}
+                      onOpenProfile={() => setProfileModalOpen(true)}
+                      onOpenTutorial={() => setTutorialOpen(true)}
+                    />
+                  )}
+
                   {activeTab === 'shop' && (
                     <ShopTab
                       state={state}
@@ -1436,6 +1767,17 @@ export default function App() {
                       onOpenLuckyWheel={() => setLuckyWheelOpen(true)}
                       onPurchaseGear={handlePurchaseGear}
                       onPurchaseCoinBundle={handlePurchaseCoinBundle}
+                      rewardsSlot={
+                        <RewardsCard
+                          signedIn={Boolean(accountSession)}
+                          telegram={rewardConfig.telegram}
+                          telegramClaimed={telegramClaimed}
+                          onSignIn={() => setAccountModalMode('register')}
+                          onRedeemGiftCode={handleRedeemGiftCode}
+                          onJoinChannel={handleJoinTelegramChannel}
+                          onClaimChannelReward={handleClaimTelegramReward}
+                        />
+                      }
                     />
                   )}
                 </motion.div>
@@ -1443,7 +1785,7 @@ export default function App() {
 
               {/* Bottom hint: save the game from Settings for +100 coins */}
               {activeTab === 'home' && !accountSession && !state.accountLinkBonusClaimed && (
-                <SaveRewardHintBanner onOpenSettings={() => setProfileModalOpen(true)} />
+                <SaveRewardHintBanner onOpenSettings={() => handleSelectTab('settings')} />
               )}
 
               {/* SIGNATURE FLOATING ASYMMETRIC GAME DOCK */}
@@ -1527,6 +1869,10 @@ export default function App() {
               setState((prev) => ({ ...prev, audio }))
             }
             onOpenTutorial={() => setTutorialOpen(true)}
+            onOpenSettings={() => {
+              setProfileModalOpen(false);
+              handleSelectTab('settings');
+            }}
             onResetProgress={() => {
               const fresh = createInitialPlayerState();
               setState(fresh);
@@ -1615,8 +1961,22 @@ export default function App() {
             </motion.div>
           )}
         </AnimatePresence>
+
+        {/* Server-controlled update gate (docs/force-update.md): hard = blocking, soft = once per version */}
+        <AnimatePresence>
+          {updateGate.variant && updateGate.config && (
+            <ForceUpdateModal
+              key={`gate-${updateGate.variant}`}
+              variant={updateGate.variant}
+              config={updateGate.config}
+              currentVersionName={appVersion}
+              onUpdate={updateGate.openStore}
+              onDismiss={updateGate.variant === 'soft' ? updateGate.dismissSoft : undefined}
+            />
+          )}
+        </AnimatePresence>
       </main>
     </div>
+    </MotionPreferenceProvider>
   );
 }
-

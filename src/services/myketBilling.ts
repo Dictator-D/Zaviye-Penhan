@@ -78,6 +78,16 @@ export interface NativeMyketBillingResult {
   purchaseToken?: string;
   orderId?: string;
   reason?: 'verified' | 'cancelled' | 'failed' | 'offline';
+  /** v1.3.0 native shell: signed Myket receipt (verified again on the server) */
+  originalJson?: string;
+  signature?: string;
+}
+
+export interface MyketReceipt {
+  sku: MyketProductKey;
+  originalJson: string;
+  signature: string;
+  token: string;
 }
 
 export interface ExternalMyketBillingBridge {
@@ -90,6 +100,7 @@ export type MyketPurchaseOutcome =
       bundle: MyketCoinBundle;
       mode: 'native' | 'simulated';
       orderId?: string;
+      receipt?: MyketReceipt;
     }
   | {
       status: 'unavailable_in_browser';
@@ -169,11 +180,18 @@ export async function initiateMyketBundlePurchase(
       const res = await nativeBridge.purchaseProduct(productKey);
       if (res && res.purchased === true && res.verified === true) {
         markPaidPlayer(); // paying players never see interstitials
+        const receipt: MyketReceipt | undefined =
+          typeof res.originalJson === 'string' && res.originalJson &&
+          typeof res.signature === 'string' && res.signature &&
+          typeof res.purchaseToken === 'string' && res.purchaseToken
+            ? { sku: productKey, originalJson: res.originalJson, signature: res.signature, token: res.purchaseToken }
+            : undefined;
         return {
           status: 'verified',
           bundle,
           mode: 'native',
           orderId: res.orderId,
+          receipt,
         };
       }
       return {

@@ -118,6 +118,8 @@ interface TopHudProps {
   onOpenProfileModal: () => void;
   onGoToShop: () => void;
   onTapFocusPill?: () => void;
+  /** optional notification bell chip, shown right next to the focus-lamps pill */
+  inboxSlot?: React.ReactNode;
 }
 
 export const TopHud: React.FC<TopHudProps> = ({
@@ -126,6 +128,7 @@ export const TopHud: React.FC<TopHudProps> = ({
   onOpenProfileModal,
   onGoToShop,
   onTapFocusPill,
+  inboxSlot,
 }) => {
   const rank = getDetectiveRank(state.xp);
   const ringRadius = 21;
@@ -133,7 +136,7 @@ export const TopHud: React.FC<TopHudProps> = ({
   const ringOffset = ringCircumference - (rank.progressPercent / 100) * ringCircumference;
 
   return (
-    <header className="shrink-0 h-[64px] px-4 flex items-center justify-between gap-2 border-b border-[#263450]/45 bg-[#0B101B]/85 backdrop-blur-md z-20">
+    <header className="relative shrink-0 h-[64px] px-4 flex items-center justify-between gap-2 border-b border-[#263450]/45 bg-[#0B101B]/85 backdrop-blur-md z-20">
       {/* Right Side: Clickable Detective Profile Pill with Mint-Teal circular XP ring */}
       <motion.button
         type="button"
@@ -143,7 +146,7 @@ export const TopHud: React.FC<TopHudProps> = ({
           onOpenProfileModal();
         }}
         aria-label="پروفایل کارآگاه و تنظیمات"
-        className="flex items-center gap-2.5 min-w-0 max-w-[54%] py-1 pl-2.5 pr-1 rounded-full hover:bg-[#151D2E] transition-colors cursor-pointer text-right"
+        className="flex items-center gap-1.5 min-w-0 max-w-[54%] py-1 pl-1 pr-1 rounded-full hover:bg-[#151D2E] transition-colors cursor-pointer text-right"
       >
         <div className="relative w-[46px] h-[46px] flex items-center justify-center shrink-0">
           <svg
@@ -167,25 +170,35 @@ export const TopHud: React.FC<TopHudProps> = ({
           <div className="w-[38px] h-[38px] rounded-full overflow-hidden flex items-center justify-center bg-[#151D2E]">
             <DetectiveAvatarIcon size={38} />
           </div>
+          {/* Level badge on the XP ring (frees the text column for the bell next to the lamps) */}
+          <span
+            data-testid="hud-level-badge"
+            aria-hidden="true"
+            className="absolute -bottom-0.5 -left-1 min-w-[19px] h-[19px] px-[3px] rounded-full bg-[#14B8A6] border-2 border-[#0B101B] text-[#0B101B] text-[10.5px] font-black leading-[15px] text-center tabular-nums"
+          >
+            {toPersianDigits(rank.level)}
+          </span>
         </div>
 
         <div className="min-w-0">
-          <div className="text-[12px] font-black text-[#F8FAFC] truncate leading-tight flex items-center gap-1">
-            <span>سطح {toPersianDigits(rank.level)}</span>
-            <span className="text-[#475569] font-normal" aria-hidden="true">|</span>
-            <span>{rank.rankName}</span>
+          <div className="text-[12px] font-black text-[#F8FAFC] truncate leading-tight">
+            <span className="sr-only">سطح {toPersianDigits(rank.level)}، </span>
+            {rank.rankName}
           </div>
           <div
             data-testid="hud-xp-ratio"
+            aria-label={`${toPersianDigits(rank.currentXp)} از ${toPersianDigits(rank.nextThreshold)} امتیاز`}
             className="text-[10px] font-bold text-[#94A3B8] tabular-nums truncate mt-0.5"
           >
-            {toPersianDigits(rank.currentXp)} / {toPersianDigits(rank.nextThreshold)} امتیاز
+            {toPersianDigits(rank.currentXp)}/{toPersianDigits(rank.nextThreshold)}
           </div>
         </div>
       </motion.button>
 
-      {/* Left Side: Focus Pill + Coin Pill separated by 8px gap */}
+      {/* Left Side: [bell] Focus Pill + Coin Pill (8px gaps; the bell sits 6px from the lamps) */}
       <div className="flex items-center gap-2 shrink-0">
+        {inboxSlot && <div className="-ml-0.5 flex">{inboxSlot}</div>}
+
         {/* Focus Pill (height 36px, radius 18px) */}
         <motion.button
           type="button"
@@ -233,6 +246,7 @@ export const TopHud: React.FC<TopHudProps> = ({
           </span>
         </motion.button>
       </div>
+
     </header>
   );
 };
