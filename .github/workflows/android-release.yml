@@ -112,14 +112,14 @@ jobs:
       - name: Publish GitHub Release
         uses: softprops/action-gh-release@v2
         with:
+          repository: Dictator-D/Zaviye-Penhan
+          token: ${{ secrets.RELEASE_TOKEN }}
           tag_name: v${{ steps.ver.outputs.version }}
           name: زاویه پنهان v${{ steps.ver.outputs.version }}
           body: |
             نسخه امضاشده «زاویه پنهان» برای انتشار در مایکت.
             - app-release.apk : نصب مستقیم روی گوشی / آپلود در مایکت
             - app-release.aab : بسته Android App Bundle
-            Commit: ${{ github.sha }}
-          target_commitish: ${{ github.sha }}
           files: |
             out/app-release.apk
             out/app-release.aab
