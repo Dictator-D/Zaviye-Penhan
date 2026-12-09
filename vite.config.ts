@@ -16,10 +16,23 @@ function readAppVersion(): string {
   return process.env.npm_package_version || '';
 }
 
+/** Android versionCode (force-update gate fallback when the native App plugin is unavailable). */
+function readAppVersionCode(): string {
+  try {
+    const gradle = fs.readFileSync(path.resolve(__dirname, 'android/app/build.gradle'), 'utf8');
+    const m = gradle.match(/versionCode\s+(\d+)/);
+    if (m) return m[1];
+  } catch {
+    // fall through
+  }
+  return '';
+}
+
 export default defineConfig(() => {
   return {
     define: {
       __APP_VERSION__: JSON.stringify(readAppVersion()),
+      __APP_VERSION_CODE__: JSON.stringify(readAppVersionCode()),
     },
     plugins: [
       react(),

@@ -37,6 +37,7 @@ interface ZaviehNativePlugin {
   requestNotificationPermission(): Promise<{ requested: boolean }>;
   setNotificationsEnabled(opts: { enabled: boolean }): Promise<void>;
   getDeviceId(): Promise<{ deviceId: string }>;
+  openStore(opts: { deepLink: string; webUrl: string }): Promise<{ opened: 'myket' | 'web' | 'none' }>;
 }
 
 const ZaviehNative = registerPlugin<ZaviehNativePlugin>('ZaviehNative');
@@ -173,5 +174,32 @@ export async function getNativeAppVersion(): Promise<string> {
     return cfg?.versionName || '';
   } catch {
     return '';
+  }
+}
+
+/**
+ * Force-update button: opens Myket on the game's page (myket:// intent, then the https page).
+ * Web / older shells: falls back to opening the https URL.
+ */
+export async function openStorePage(deepLink: string, webUrl: string): Promise<void> {
+  if (Capacitor.isNativePlatform() && Capacitor.getPlatform() === 'android') {
+    try {
+      const res = await ZaviehNative.openStore({ deepLink, webUrl });
+      if (res?.opened && res.opened !== 'none') return;
+    } catch {
+      // older native shell without openStore: fall through
+    }
+    try {
+      // Capacitor hands non-app URLs to Android as an ACTION_VIEW intent (Myket / browser).
+      window.location.href = webUrl;
+      return;
+    } catch {
+      // ignore
+    }
+  }
+  try {
+    window.open(webUrl, '_blank', 'noopener');
+  } catch {
+    // ignore
   }
 }

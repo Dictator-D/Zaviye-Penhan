@@ -80,6 +80,8 @@ import {
 import { getNativeAppVersion, setNativeNotificationsEnabled } from './native/androidBridges';
 import { SettingsModal } from './components/SettingsModal';
 import { MotionPreferenceProvider } from './components/MotionPreference';
+import { ForceUpdateModal } from './components/ForceUpdateModal';
+import { useAppVersionGate } from './components/useAppVersionGate';
 import { IntroScreen } from './components/IntroScreen';
 import { TopHud } from './components/TactileUI';
 import { CoinFlyOverlay, type CoinBurstEvent } from './components/CoinFlyOverlay';
@@ -156,6 +158,7 @@ export default function App() {
   const [appVersion, setAppVersion] = useState<string>(() =>
     typeof __APP_VERSION__ === 'string' ? __APP_VERSION__ : ''
   );
+  const updateGate = useAppVersionGate();
   const [dailyStreakModalOpen, setDailyStreakModalOpen] = useState(false);
   const [luckyWheelOpen, setLuckyWheelOpen] = useState(false);
   const [videoSpinTriggerKey, setVideoSpinTriggerKey] = useState(0);
@@ -1807,6 +1810,20 @@ export default function App() {
                 </button>
               )}
             </motion.div>
+          )}
+        </AnimatePresence>
+
+        {/* Server-controlled update gate (docs/force-update.md): hard = blocking, soft = once per version */}
+        <AnimatePresence>
+          {updateGate.variant && updateGate.config && (
+            <ForceUpdateModal
+              key={`gate-${updateGate.variant}`}
+              variant={updateGate.variant}
+              config={updateGate.config}
+              currentVersionName={appVersion}
+              onUpdate={updateGate.openStore}
+              onDismiss={updateGate.variant === 'soft' ? updateGate.dismissSoft : undefined}
+            />
           )}
         </AnimatePresence>
       </main>

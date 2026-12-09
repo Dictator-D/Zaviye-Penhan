@@ -9,6 +9,7 @@ Live URL: https://zaviye-penhan-api.hh09981960321.workers.dev
 | `/api/content/manifest` | GET | online stages/seasons manifest (KV) read by the game on launch — `ETag` + `If-None-Match` → `304` |
 | `/api/content/version` | GET | lightweight version check used by the Android notification worker (`ETag`/`304`) |
 | `/api/notifications/broadcast` | GET | broadcast notifications for signed-out players (`?since=&since_id=`, `ETag`/`304`) |
+| `/api/app/config` | GET / PUT | force-update / update-available gate (`ETag`/`304`; PUT needs `X-Admin-Token`) — see `docs/force-update.md` |
 | `/api/admin/notify` | POST | create a notification (header `X-Admin-Token`) — see `docs/notifications.md` |
 | `/api/content/manifest` | PUT | publish new stages (header `X-Admin-Token`) |
 | `/api/auth/register`, `/api/auth/login` | POST | mobile + password accounts (PBKDF2-SHA256, 100k iterations, random salt, lockout after 8 failures) |

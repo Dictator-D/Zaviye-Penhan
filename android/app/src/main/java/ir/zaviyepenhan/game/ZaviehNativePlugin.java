@@ -431,4 +431,38 @@ public class ZaviehNativePlugin extends Plugin {
         }
         call.resolve(ret);
     }
+    // =====================================================================
+    // Store (force-update modal): Myket app first, then the web page
+    // =====================================================================
+    @PluginMethod
+    public void openStore(PluginCall call) {
+        String deepLink = call.getString("deepLink", "myket://details?id=" + getContext().getPackageName());
+        String webUrl = call.getString("webUrl", "https://myket.ir/app/" + getContext().getPackageName());
+        JSObject ret = new JSObject();
+        if (startView(deepLink, "ir.mservices.market") || startView(deepLink, null)) {
+            ret.put("opened", "myket");
+        } else if (startView(webUrl, null)) {
+            ret.put("opened", "web");
+        } else {
+            ret.put("opened", "none");
+        }
+        call.resolve(ret);
+    }
+
+    private boolean startView(String url, String targetPackage) {
+        if (!has(url)) return false;
+        try {
+            android.content.Intent intent = new android.content.Intent(
+                    android.content.Intent.ACTION_VIEW, android.net.Uri.parse(url));
+            intent.addFlags(android.content.Intent.FLAG_ACTIVITY_NEW_TASK);
+            if (targetPackage != null) intent.setPackage(targetPackage);
+            getActivity().startActivity(intent);
+            return true;
+        } catch (android.content.ActivityNotFoundException e) {
+            return false;
+        } catch (Exception e) {
+            Log.w(TAG, "openStore failed for " + url, e);
+            return false;
+        }
+    }
 }

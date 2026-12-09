@@ -18,6 +18,7 @@ import {
   normaliseVerdict,
   validClientMsgId,
 } from './text';
+import { type AppVersionConfig, DEFAULT_APP_CONFIG, normaliseAppConfig } from '../../src/logic/forceUpdate';
 
 interface RateLimiter {
   limit(opts: { key: string }): Promise<{ success: boolean }>;
@@ -59,12 +60,15 @@ const MODEL_THINKING: Record<string, Record<string, unknown> | undefined> = {
   'gemini-3-flash-preview': { thinkingLevel: 'minimal' },
 };
 const SUPABASE_URL = 'https://upfacxrhhpjevcreuwft.supabase.co';
-const API_REVISION = '2026-12-09';
+const API_REVISION = '2026-12-09-s6';
 
 const PBKDF2_ITERATIONS = 100_000; // Workers WebCrypto maximum
 const TOKEN_TTL_SEC = 60 * 60 * 24 * 180; // 180 days
 const MAX_SAVE_BYTES = 256 * 1024;
 const CONTENT_KEY = 'content:manifest';
+/** Force-update / update-available gate (docs/force-update.md). */
+const APP_CONFIG_KEY = 'config:app';
+const APP_CONFIG_CACHE_CONTROL = 'public, max-age=60';
 
 type CaseLike = { id: number; title: string; narrative: string; hiddenTruth: string };
 const BUILT_IN_CASES: CaseLike[] = [...MYSTERY_CASES, ...SEASON_TWO_SAMPLE_CASES];
@@ -762,6 +766,67 @@ async function handleContentPut(req: Request, env: Env, ctx: ExecutionContext): 
 }
 
 /* ----------------------------------------------------------------------------
+ * App version gate (force update / update available), docs/force-update.md
+ * -------------------------------------------------------------------------- */
+let appConfigMemo: { raw: string; body: string; etag: string; config: AppVersionConfig } | null = null;
+
+async function loadAppConfig(env: Env): Promise<{ body: string; etag: string; config: AppVersionConfig }> {
+  const raw = (await env.CONTENT.get(APP_CONFIG_KEY, { cacheTtl: KV_CACHE_TTL })) ?? '';
+  if (appConfigMemo && appConfigMemo.raw === raw) return appConfigMemo;
+  let parsed: unknown = null;
+  try {
+    parsed = raw ? JSON.parse(raw) : null;
+  } catch {
+    parsed = null;
+  }
+  const config = normaliseAppConfig(parsed ?? DEFAULT_APP_CONFIG);
+  const body = JSON.stringify(config);
+  const etag = `"app-${config.minVersionCode}-${config.latestVersionCode}-${(await sha256Hex(body)).slice(0, 16)}"`;
+  appConfigMemo = { raw, body, etag, config };
+  return appConfigMemo;
+}
+
+async function handleAppConfigGet(req: Request, env: Env): Promise<Response> {
+  const c = await loadAppConfig(env);
+  if (etagMatches(req.headers.get('If-None-Match'), c.etag)) return notModified(c.etag, APP_CONFIG_CACHE_CONTROL);
+  return new Response(c.body, {
+    status: 200,
+    headers: {
+      'Content-Type': 'application/json; charset=utf-8',
+      'Cache-Control': APP_CONFIG_CACHE_CONTROL,
+      ETag: c.etag,
+      ...CORS_HEADERS,
+    },
+  });
+}
+
+/** Partial update: fields not in the body keep their current value. */
+async function handleAppConfigPut(req: Request, env: Env): Promise<Response> {
+  if (!isAdmin(req, env)) return json({ error: 'unauthorized' }, 401);
+  const body = await readJson<Record<string, unknown>>(req, 32 * 1024);
+  if (!body || typeof body !== 'object' || Array.isArray(body)) return json({ error: 'JSON object expected' }, 400);
+  for (const k of ['minVersionCode', 'latestVersionCode']) {
+    if (k in body && !(typeof body[k] === 'number' && Number.isInteger(body[k]) && (body[k] as number) >= 0)) {
+      return json({ error: `${k} must be a non-negative integer` }, 400);
+    }
+  }
+  if ('changelog' in body && !Array.isArray(body.changelog)) return json({ error: 'changelog must be an array of strings' }, 400);
+  const current = (await loadAppConfig(env)).config;
+  const next = normaliseAppConfig(body, current);
+  if (
+    typeof body.latestVersionCode === 'number' &&
+    typeof body.minVersionCode === 'number' &&
+    body.latestVersionCode < body.minVersionCode
+  ) {
+    return json({ error: 'latestVersionCode must be >= minVersionCode' }, 400);
+  }
+  next.updatedAt = new Date().toISOString();
+  await env.CONTENT.put(APP_CONFIG_KEY, JSON.stringify(next));
+  appConfigMemo = null;
+  return json({ ok: true, config: next });
+}
+
+/* ----------------------------------------------------------------------------
  * Notification inbox (Supabase table public.notifications, see docs/notifications.md)
  * -------------------------------------------------------------------------- */
 function toFaDigits(n: number | string): string {
@@ -1045,6 +1110,9 @@ export default {
       if (pathname === '/api/content/manifest' && req.method === 'GET') return handleContentGet(req, env);
       if (pathname === '/api/content/version' && req.method === 'GET') return handleContentVersion(req, env);
       if (pathname === '/api/content/manifest' && req.method === 'PUT') return handleContentPut(req, env, ctx);
+
+      if (pathname === '/api/app/config' && req.method === 'GET') return handleAppConfigGet(req, env);
+      if (pathname === '/api/app/config' && req.method === 'PUT') return handleAppConfigPut(req, env);
 
       if (pathname === '/api/notifications/broadcast' && req.method === 'GET') return handleBroadcast(req, env);
       if (pathname === '/api/admin/notify' && req.method === 'POST') return handleAdminNotify(req, env);
