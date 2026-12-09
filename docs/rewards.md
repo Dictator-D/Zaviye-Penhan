@@ -40,6 +40,11 @@ A retry after a network error can therefore never pay twice.
 * Rate limit in SQL: 8 failed tries per hour or 40 tries per day per account → `rate_limited`;
   plus the Worker per-IP / per-user limits.
 * Google sign-in is required (the card explains it and offers «ورود با گوگل»).
+* **Old clients (before v1.3.0)** have no gift-code card: a gift code typed into their invite-code
+  box calls `zp_redeem_referral` directly. Since migration `005_gift_code_legacy_bridge.sql` that
+  function normalises the code the same way and sends any 7–32 character code to
+  `zp_redeem_gift_code` (same limits, one use per account); the old client then collects the coins
+  with `zp_claim_coin_grants()`. A repeat by the same account answers `already_redeemed`.
 
 ### Creating codes
 
