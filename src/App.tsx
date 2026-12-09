@@ -20,6 +20,7 @@ import {
   toPersianDigits,
   validateReferralCode,
 } from './logic/gameRules';
+import { applyHintPurchase } from './logic/caseHints';
 import {
   LUCKY_WHEEL_COOLDOWN_MS,
   LUCKY_WHEEL_INSTANT_SPIN_COST,
@@ -1331,10 +1332,24 @@ export default function App() {
             xpEarned: existing?.xpEarned ?? 0,
             wrongAttempts: 0,
             clearedViaSolution: false,
+            // bought targeted hints stay bought on replay (never charged twice)
+            boughtHints: existing?.boughtHints,
           },
         },
       };
     });
+  };
+
+  const handleBuyHint = (caseId: number, hintId: string): boolean => {
+    const caseObj = allCases.find((c) => c.id === caseId);
+    if (!caseObj) return false;
+    const check = applyHintPurchase(state, caseObj, hintId);
+    if (!check.ok) return check.reason === 'already_bought';
+    setState((prev) => {
+      const res = applyHintPurchase(prev, caseObj, hintId);
+      return res.ok ? res.state : prev;
+    });
+    return true;
   };
 
   const handleRecoverHeartsWithCoins = (): boolean => {
@@ -1462,6 +1477,7 @@ export default function App() {
                 }}
                 onRecordQuestion={handleRecordQuestion}
                 onUnlockClue={handleUnlockClue}
+                onBuyHint={handleBuyHint}
                 onRecordWrongVerdict={handleRecordWrongVerdict}
                 onSolveCase={handleSolveCase}
                 onInstantSolveCase={handleInstantSolveCase}

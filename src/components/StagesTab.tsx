@@ -6,7 +6,8 @@ import {
   isCaseUnlocked,
   toPersianDigits,
 } from '../logic/gameRules';
-import type { MysteryCase, PlayerState } from '../types/game';
+import type { CaseProgress, MysteryCase, PlayerState } from '../types/game';
+import { getCaseListStatus, type CaseListStatus } from '../logic/caseHints';
 import {
   BellIcon,
   CaseThemeIllustration,
@@ -36,6 +37,38 @@ const PLAYFIELD_WIDTH = 320;
 const X_PATTERN_PCT = [0.5, 0.76, 0.5, 0.24]; // Center -> Right -> Center -> Left -> Center...
 const FIRST_NODE_Y = 82;
 const BASE_STEP_Y = 154;
+
+const STATUS_META: Record<CaseListStatus, { label: string; className: string }> = {
+  locked: { label: 'قفل', className: 'bg-[#111827] border-[#2C3C5B] text-[#94A3B8]' },
+  new: { label: 'آماده شروع', className: 'bg-[#1D273D] border-[#3B527A] text-[#E2E8F0]' },
+  in_progress: { label: 'نیمه‌کاره', className: 'bg-[#11262A] border-[#14B8A6]/60 text-[#2DD4BF]' },
+  solved: { label: 'حل شده', className: 'bg-[#14B8A6] border-[#14B8A6] text-[#0B101B]' },
+};
+
+/** One status chip used by the map callout and the brief sheet (locked / new / in progress / solved). */
+const CaseStatusBadge: React.FC<{ status: CaseListStatus; testId?: string }> = ({ status, testId }) => {
+  const meta = STATUS_META[status];
+  return (
+    <span
+      data-testid={testId}
+      data-status={status}
+      className={`inline-flex items-center gap-1 px-2.5 py-1 rounded-full border text-[10.5px] font-black leading-none whitespace-nowrap ${meta.className}`}
+    >
+      {status === 'solved' ? <CheckIcon size={12} /> : status === 'locked' ? <PadlockIcon size={11} tone="slate" /> : null}
+      <span>{meta.label}</span>
+    </span>
+  );
+};
+
+/** «۳ از ۱۰ سؤال • ۱ سرنخ» — progress facts for a started case, '' when nothing to say. */
+function progressLine(c: MysteryCase, prog: CaseProgress | undefined): string {
+  if (!prog) return '';
+  const parts: string[] = [];
+  if (prog.questionsUsed > 0) parts.push(`${toPersianDigits(prog.questionsUsed)} از ${toPersianDigits(c.maxQuestions)} سؤال`);
+  if (prog.unlockedClues.length > 0) parts.push(`${toPersianDigits(prog.unlockedClues.length)} سرنخ`);
+  if ((prog.wrongAttempts ?? 0) > 0) parts.push(`${toPersianDigits(prog.wrongAttempts)} پاسخ غلط`);
+  return parts.join('، ');
+}
 
 interface PositionedNode {
   caseItem: MysteryCase;
@@ -537,9 +570,17 @@ export const StagesTab: React.FC<StagesTabProps> = ({
                         >
                           <span
                             data-testid={`stage-pill-${c.id}`}
-                            className="inline-flex items-center gap-1.5 px-3.5 py-1.5 rounded-full bg-[#151D2E]/95 border border-[#263450] text-[11px] font-bold text-[#94A3B8] leading-none whitespace-nowrap"
+                            data-status={unlocked ? 'open' : 'locked'}
+                            className={`inline-flex items-center gap-1.5 px-3.5 py-1.5 rounded-full border text-[11px] leading-none whitespace-nowrap ${
+                              unlocked
+                                ? 'bg-[#151D2E] border-[#3B527A] font-extrabold text-[#F8FAFC] shadow-[0_4px_10px_rgba(3,6,14,0.45)]'
+                                : 'bg-[#121a2a]/95 border-[#223049] font-bold text-[#8391A7]'
+                            }`}
                           >
-                            <span className={`w-2 h-2 rounded-full shrink-0 ${tierMeta.dotClass}`} aria-hidden="true" />
+                            <span
+                              className={`w-2 h-2 rounded-full shrink-0 ${tierMeta.dotClass} ${unlocked ? '' : 'opacity-60'}`}
+                              aria-hidden="true"
+                            />
                             <span>
                               {toPersianDigits(displayNum)}. {c.title}
                             </span>
@@ -593,6 +634,19 @@ export const StagesTab: React.FC<StagesTabProps> = ({
                               </div>
                             </div>
 
+                            {/* Status chip + progress so far (consistent with the brief sheet) */}
+                            <div className="flex flex-wrap items-center gap-2">
+                              <CaseStatusBadge
+                                status={getCaseListStatus(true, state.cases[c.id])}
+                                testId="callout-status-badge"
+                              />
+                              {progressLine(c, state.cases[c.id]) && (
+                                <span className="text-[11px] font-bold text-[#94A3B8] tabular-nums leading-snug">
+                                  {progressLine(c, state.cases[c.id])}
+                                </span>
+                              )}
+                            </div>
+
                             {/* Full 100% Inner-Width Mystery Hook Paragraph — ZERO line-clamp, ZERO "..." truncation */}
                             <p className="w-full text-[13px] leading-[1.8] text-[#94A3B8] break-words">
                               {c.preview}
@@ -613,7 +667,11 @@ export const StagesTab: React.FC<StagesTabProps> = ({
                                 }}
                                 className="btn-3d btn-3d-amber sheen-sweep flex-1 h-[46px] px-3.5 rounded-[15px] text-xs font-black flex items-center justify-center gap-1.5 cursor-pointer whitespace-nowrap"
                               >
-                                <span>شروع پرونده</span>
+                                <span>
+                                  {getCaseListStatus(true, state.cases[c.id]) === 'in_progress'
+                                    ? 'ادامه پرونده'
+                                    : 'شروع پرونده'}
+                                </span>
                                 <ChevronLeftIcon size={17} />
                               </button>
                             </div>
@@ -687,7 +745,29 @@ export const StagesTab: React.FC<StagesTabProps> = ({
                 </button>
               </div>
 
-              <p className="text-[13px] leading-[1.8] text-[#94A3B8] rounded-[16px] bg-[#1D273D] p-4 border border-[#263450] break-words">
+              <div className="flex flex-wrap items-center gap-2 px-1" data-testid="brief-status-row">
+                <CaseStatusBadge
+                  status={getCaseListStatus(
+                    isCaseUnlocked(briefCase, state, allCases),
+                    state.cases[briefCase.id]
+                  )}
+                  testId="brief-status-badge"
+                />
+                {state.cases[briefCase.id]?.solved && (
+                  <span className="inline-flex items-center gap-0.5" aria-label={`${toPersianDigits(state.cases[briefCase.id]?.stars ?? 0)} ستاره`}>
+                    {[1, 2, 3].map((st) => (
+                      <StarIcon key={st} size={14} filled={(state.cases[briefCase.id]?.stars ?? 0) >= st} />
+                    ))}
+                  </span>
+                )}
+                {progressLine(briefCase, state.cases[briefCase.id]) && (
+                  <span className="text-[11px] font-bold text-[#94A3B8] tabular-nums leading-snug">
+                    {progressLine(briefCase, state.cases[briefCase.id])}
+                  </span>
+                )}
+              </div>
+
+              <p className="text-[13.5px] leading-[1.85] text-[#CBD5E1] rounded-[16px] bg-[#1D273D] p-4 border border-[#263450] break-words">
                 {briefCase.preview}
               </p>
 
@@ -712,7 +792,11 @@ export const StagesTab: React.FC<StagesTabProps> = ({
                 className="btn-3d btn-3d-amber sheen-sweep w-full h-[54px] px-4 rounded-[18px] text-[15px] font-black flex items-center justify-center gap-2 cursor-pointer"
               >
                 <span>
-                  {state.cases[briefCase.id]?.solved ? 'مرور و بازی مجدد پرونده' : 'ورود به بازجویی'}
+                  {state.cases[briefCase.id]?.solved
+                    ? 'مرور و بازی مجدد پرونده'
+                    : getCaseListStatus(true, state.cases[briefCase.id]) === 'in_progress'
+                    ? 'ادامه بازجویی'
+                    : 'ورود به بازجویی'}
                 </span>
                 <ChevronLeftIcon size={19} />
               </button>

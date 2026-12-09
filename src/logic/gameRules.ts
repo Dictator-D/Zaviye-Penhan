@@ -618,6 +618,9 @@ export function loadPlayerState(): PlayerState {
             ...rawProg,
             caseId: numericId,
             wrongAttempts: inferredWrong,
+            boughtHints: Array.isArray(rawProg.boughtHints)
+              ? rawProg.boughtHints.filter((h): h is string => typeof h === 'string')
+              : undefined,
           };
         }
       }

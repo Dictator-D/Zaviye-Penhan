@@ -20,6 +20,19 @@ export interface QaRule {
   hint?: string;
 }
 
+/**
+ * Optional hand-written targeted-hint tier (manifest field `hints`, gentlest first).
+ * When a case has none, tiers are generated from its qaRules (see logic/caseHints.ts).
+ */
+export interface CaseHintTier {
+  /** stable id (keeps purchases valid if tiers are reordered); defaults to its position */
+  id?: string;
+  text: string;
+  /** player-question keywords meaning this fact is already uncovered */
+  keywords?: string[];
+  kind?: 'deadend' | 'fact' | 'direction';
+}
+
 export interface MysteryCase {
   id: number;
   season?: 1 | 2;
@@ -46,6 +59,10 @@ export interface MysteryCase {
   qaRules: QaRule[];
   /** Starter suggestion questions for guided discovery */
   suggestedQuestions: string[];
+  /** Optional (manifest v3+): targeted-hint tiers; generated from qaRules when absent */
+  hints?: CaseHintTier[];
+  /** Optional (manifest v3+): people / suspects shown in «پرونده در یک نگاه» */
+  people?: string[];
 }
 
 export type PlayerSegmentId = 'completed' | 'active_midway' | 'inactive_midway';
@@ -119,6 +136,8 @@ export interface CaseProgress {
   coinsEarned: number;
   xpEarned: number;
   clearedViaSolution?: boolean;
+  /** ids of targeted hints bought for this case (kept across replays; never charged twice) */
+  boughtHints?: string[];
 }
 
 export interface DailyChestState {
