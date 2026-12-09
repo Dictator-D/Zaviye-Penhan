@@ -2,7 +2,7 @@ export type DifficultyTier = 'easy' | 'medium' | 'hard';
 
 export type VerdictType = 'yes' | 'no' | 'close' | 'irrelevant';
 
-export type MainTab = 'home' | 'stages' | 'shop';
+export type MainTab = 'home' | 'stages' | 'shop' | 'settings';
 
 export type AiMode = 'live' | 'offline';
 

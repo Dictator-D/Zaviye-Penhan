@@ -78,7 +78,7 @@ import {
   type DeviceSettings,
 } from './logic/settings';
 import { getNativeAppVersion, setNativeNotificationsEnabled } from './native/androidBridges';
-import { SettingsModal } from './components/SettingsModal';
+import { SettingsTab } from './components/SettingsTab';
 import { MotionPreferenceProvider } from './components/MotionPreference';
 import { ForceUpdateModal } from './components/ForceUpdateModal';
 import { useAppVersionGate } from './components/useAppVersionGate';
@@ -123,11 +123,12 @@ import {
   type RewardVideoConfig,
 } from './components/Overlays';
 
-// Matches visual RTL dock order: Right (stages=0), Center (home=1), Left (shop=2)
+// Matches visual RTL dock order, right to left: stages=0, home=1, shop=2, settings=3
 const TAB_ORDER: Record<MainTab, number> = {
   stages: 0,
   home: 1,
   shop: 2,
+  settings: 3,
 };
 
 export default function App() {
@@ -153,7 +154,6 @@ export default function App() {
   const [openCaseId, setOpenCaseId] = useState<number | null>(null);
   const [tutorialOpen, setTutorialOpen] = useState(false);
   const [profileModalOpen, setProfileModalOpen] = useState(false);
-  const [settingsOpen, setSettingsOpen] = useState(false);
   const [deviceSettings, setDeviceSettings] = useState<DeviceSettings>(() => loadDeviceSettings());
   const [appVersion, setAppVersion] = useState<string>(() =>
     typeof __APP_VERSION__ === 'string' ? __APP_VERSION__ : ''
@@ -1523,7 +1523,6 @@ export default function App() {
                   }
                 }}
                 inboxSlot={<InboxBell unread={inboxUnread} onOpen={openInbox} />}
-                onOpenSettings={() => setSettingsOpen(true)}
               />
 
               {/* Notification preview (compact, auto-hides) + full inbox panel */}
@@ -1593,6 +1592,20 @@ export default function App() {
                     />
                   )}
 
+                  {activeTab === 'settings' && (
+                    <SettingsTab
+                      audio={state.audio}
+                      device={deviceSettings}
+                      accountSession={accountSession}
+                      appVersion={appVersion}
+                      onChangeAudio={(audio: AudioSettings) => setState((prev) => ({ ...prev, audio }))}
+                      onChangeDevice={updateDeviceSettings}
+                      onOpenAccount={() => setAccountModalMode('register')}
+                      onOpenProfile={() => setProfileModalOpen(true)}
+                      onOpenTutorial={() => setTutorialOpen(true)}
+                    />
+                  )}
+
                   {activeTab === 'shop' && (
                     <ShopTab
                       state={state}
@@ -1612,7 +1625,7 @@ export default function App() {
 
               {/* Bottom hint: save the game from Settings for +100 coins */}
               {activeTab === 'home' && !accountSession && !state.accountLinkBonusClaimed && (
-                <SaveRewardHintBanner onOpenSettings={() => setProfileModalOpen(true)} />
+                <SaveRewardHintBanner onOpenSettings={() => handleSelectTab('settings')} />
               )}
 
               {/* SIGNATURE FLOATING ASYMMETRIC GAME DOCK */}
@@ -1698,7 +1711,7 @@ export default function App() {
             onOpenTutorial={() => setTutorialOpen(true)}
             onOpenSettings={() => {
               setProfileModalOpen(false);
-              setSettingsOpen(true);
+              handleSelectTab('settings');
             }}
             onResetProgress={() => {
               const fresh = createInitialPlayerState();
@@ -1708,30 +1721,6 @@ export default function App() {
               showToastMessage('تمام پیشرفت پرونده‌ها به حالت اولیه بازنشانی شد.');
             }}
             onClose={() => setProfileModalOpen(false)}
-          />
-        )}
-
-        {settingsOpen && (
-          <SettingsModal
-            audio={state.audio}
-            device={deviceSettings}
-            accountSession={accountSession}
-            appVersion={appVersion}
-            onChangeAudio={(audio: AudioSettings) => setState((prev) => ({ ...prev, audio }))}
-            onChangeDevice={updateDeviceSettings}
-            onOpenAccount={() => {
-              setSettingsOpen(false);
-              setAccountModalMode('register');
-            }}
-            onOpenProfile={() => {
-              setSettingsOpen(false);
-              setProfileModalOpen(true);
-            }}
-            onOpenTutorial={() => {
-              setSettingsOpen(false);
-              setTutorialOpen(true);
-            }}
-            onClose={() => setSettingsOpen(false)}
           />
         )}
 

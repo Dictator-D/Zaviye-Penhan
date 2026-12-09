@@ -291,6 +291,40 @@ export const ShopBagIcon: React.FC<IconProps & { active?: boolean }> = ({
 );
 
 /**
+ * 6b. Illustrated Cog / Settings Icon (Settings Dock Slot), same chunky filled style as the map and bag
+ */
+export const SettingsCogTabIcon: React.FC<IconProps & { active?: boolean }> = ({
+  className = '',
+  size = 26,
+  active = false,
+}) => (
+  <svg width={size} height={size} viewBox="0 0 32 32" fill="none" className={`shrink-0 ${className}`} aria-hidden="true">
+    {/* Cog shadow (3D depth) */}
+    <path
+      d="M14.38 4.41 L17.62 4.41 L18.24 7.17 L21.02 8.31 L23.40 6.80 L25.70 9.10 L24.19 11.48 L25.33 14.26 L28.09 14.88 L28.09 18.12 L25.33 18.74 L24.19 21.52 L25.70 23.90 L23.40 26.20 L21.02 24.69 L18.24 25.83 L17.62 28.59 L14.38 28.59 L13.76 25.83 L10.98 24.69 L8.60 26.20 L6.30 23.90 L7.81 21.52 L6.67 18.74 L3.91 18.12 L3.91 14.88 L6.67 14.26 L7.81 11.48 L6.30 9.10 L8.60 6.80 L10.98 8.31 L13.76 7.17Z"
+      transform="translate(0 1.4)"
+      fill={active ? '#0F766E' : '#1E293B'}
+      stroke={active ? '#0F766E' : '#1E293B'}
+      strokeWidth="1.6"
+      strokeLinejoin="round"
+    />
+    {/* Cog body */}
+    <path
+      d="M14.38 4.41 L17.62 4.41 L18.24 7.17 L21.02 8.31 L23.40 6.80 L25.70 9.10 L24.19 11.48 L25.33 14.26 L28.09 14.88 L28.09 18.12 L25.33 18.74 L24.19 21.52 L25.70 23.90 L23.40 26.20 L21.02 24.69 L18.24 25.83 L17.62 28.59 L14.38 28.59 L13.76 25.83 L10.98 24.69 L8.60 26.20 L6.30 23.90 L7.81 21.52 L6.67 18.74 L3.91 18.12 L3.91 14.88 L6.67 14.26 L7.81 11.48 L6.30 9.10 L8.60 6.80 L10.98 8.31 L13.76 7.17Z"
+      fill={active ? '#14B8A6' : '#334155'}
+      stroke={active ? '#14B8A6' : '#334155'}
+      strokeWidth="1.6"
+      strokeLinejoin="round"
+    />
+    {/* Inner well */}
+    <circle cx="16" cy="16.5" r="6.4" fill={active ? '#0B101B' : '#1E293B'} />
+    {/* Amber hub */}
+    <circle cx="16" cy="16.5" r="3.9" fill={active ? '#F59E0B' : '#94A3B8'} stroke="#0B101B" strokeWidth="1.2" />
+    <circle cx="16" cy="16.5" r="1.5" fill="#FFFBEB" />
+  </svg>
+);
+
+/**
  * 7. Crisp Illustrated Magnifying Glass (Center Raised Play Button & Clues Button)
  */
 export const HeroMagnifierIcon: React.FC<IconProps & { darkMode?: boolean }> = ({

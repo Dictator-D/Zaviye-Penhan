@@ -6,7 +6,7 @@
  * backdrop-filter, no per-item springs in the list, will-change only on the moving panel,
  * and `prefers-reduced-motion` turns movement into plain fades (MotionConfig reducedMotion="user").
  */
-import React, { useEffect, useMemo } from 'react';
+import React, { useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { AnimatePresence, MotionConfig, motion } from 'motion/react';
 import { toPersianDigits } from '../logic/gameRules';
 import type { InboxNotification } from '../services/notificationInbox';
@@ -52,12 +52,33 @@ const KindIcon: React.FC<{ kind: InboxNotification['kind']; size?: number }> = (
   return <BellIcon size={size} className="text-[#FBBF24]" />;
 };
 
-/** Small arrow pointing down-left (↙), drawn like the game's other stroke icons. */
-const ArrowDownLeftIcon: React.FC<{ size?: number; className?: string }> = ({ size = 14, className = '' }) => (
+/** Small arrow pointing up (↑, toward the bell in the HUD), drawn like the game's other stroke icons. */
+const ArrowUpIcon: React.FC<{ size?: number; className?: string }> = ({ size = 14, className = '' }) => (
   <svg width={size} height={size} viewBox="0 0 24 24" fill="none" className={`shrink-0 ${className}`} aria-hidden="true">
-    <path d="M17 7L7.5 16.5M7 9.5V17H14.5" stroke="currentColor" strokeWidth="2.6" strokeLinecap="round" strokeLinejoin="round" />
+    <path d="M12 19V6M6.5 11.5L12 6L17.5 11.5" stroke="currentColor" strokeWidth="2.6" strokeLinecap="round" strokeLinejoin="round" />
   </svg>
 );
+
+/** x (px from the toast's left edge) of the bell's centre; the caret notch sits there. */
+function useBellCaretX(active: boolean, toastRef: React.RefObject<HTMLElement | null>): number | null {
+  const [x, setX] = useState<number | null>(null);
+  useLayoutEffect(() => {
+    if (!active) return;
+    const measure = () => {
+      const toast = toastRef.current;
+      const bell = document.querySelector('[data-testid="inbox-bell"]');
+      if (!toast || !bell) return setX(null);
+      const t = toast.getBoundingClientRect();
+      const b = bell.getBoundingClientRect();
+      const cx = b.left + b.width / 2 - t.left;
+      setX(Math.max(18, Math.min(t.width - 18, Math.round(cx))));
+    };
+    measure();
+    window.addEventListener('resize', measure);
+    return () => window.removeEventListener('resize', measure);
+  }, [active, toastRef]);
+  return x;
+}
 
 /* ------------------------------------------------------------------ bell */
 
@@ -76,11 +97,11 @@ export const InboxBell: React.FC<InboxBellProps> = React.memo(({ unread, onOpen 
     }}
     data-testid="inbox-bell"
     aria-label={unread > 0 ? `صندوق پیام‌ها: ${toPersianDigits(unread)} پیام خوانده‌نشده` : 'صندوق پیام‌ها'}
-    className="relative w-[26px] h-[26px] rounded-full bg-[#151D2E] border-2 border-[#0B101B] flex items-center justify-center text-[#FBBF24] shadow-[0_2px_6px_rgba(4,7,15,0.55)] cursor-pointer"
+    className="relative w-[32px] h-[32px] rounded-full bg-[#151D2E] border border-[#263450] flex items-center justify-center text-[#FBBF24] shadow-[0_3px_10px_rgba(4,7,15,0.45)] cursor-pointer"
   >
-    {/* invisible 42px touch target */}
-    <span className="absolute -inset-2 rounded-full" aria-hidden="true" />
-    <BellIcon size={14} />
+    {/* invisible ~44px touch target (vertical growth only, so it never overlaps the lamps pill) */}
+    <span className="absolute -inset-y-[6px] -inset-x-px rounded-full" aria-hidden="true" />
+    <BellIcon size={18} />
     <AnimatePresence>
       {unread > 0 && (
         <motion.span
@@ -90,7 +111,7 @@ export const InboxBell: React.FC<InboxBellProps> = React.memo(({ unread, onOpen 
           exit={{ scale: 0.4, opacity: 0 }}
           transition={{ type: 'spring', stiffness: 520, damping: 26 }}
           data-testid="inbox-badge"
-          className="absolute -top-2 -left-2 min-w-[17px] h-[17px] px-[3px] rounded-full bg-[#F43F5E] text-[#F8FAFC] text-[9.5px] font-black leading-[13px] text-center tabular-nums border-2 border-[#0B101B]"
+          className="absolute -top-1.5 -right-1.5 min-w-[17px] h-[17px] px-[3px] rounded-full bg-[#F43F5E] text-[#F8FAFC] text-[9.5px] font-black leading-[13px] text-center tabular-nums border-2 border-[#0B101B]"
         >
           {badgeLabel(unread)}
         </motion.span>
@@ -117,12 +138,15 @@ export const InboxPreview: React.FC<InboxPreviewProps> = ({ item, onOpen, onDism
     return () => clearTimeout(t);
   }, [item, onDismiss, durationMs]);
   const reducedMotion = useReducedMotionMode();
+  const toastRef = useRef<HTMLButtonElement | null>(null);
+  const caretX = useBellCaretX(Boolean(item), toastRef);
 
   return (
     <MotionConfig reducedMotion={reducedMotion}>
       <AnimatePresence>
         {item && (
           <motion.button
+            ref={toastRef}
             key={item.id}
             type="button"
             role="status"
@@ -136,9 +160,18 @@ export const InboxPreview: React.FC<InboxPreviewProps> = ({ item, onOpen, onDism
               soundEngine.playPaperRustle();
               onOpen();
             }}
-            style={{ transformOrigin: 'top right' }}
-            className="absolute top-[70px] right-3 z-40 w-[min(300px,calc(100%-24px))] text-right rounded-[18px] bg-[#151D2E] border border-[#F59E0B]/45 px-3 py-2.5 flex items-center gap-2.5 shadow-[0_10px_26px_rgba(3,6,14,0.6)] cursor-pointer"
+            style={{ transformOrigin: caretX != null ? `${caretX}px 0px` : 'top left' }}
+            className="absolute top-[70px] left-3 z-40 w-[min(300px,calc(100%-24px))] text-right rounded-[18px] bg-[#151D2E] border border-[#F59E0B]/45 px-3 py-2.5 flex items-center gap-2.5 shadow-[0_10px_26px_rgba(3,6,14,0.6)] cursor-pointer"
           >
+            {/* caret notch under the HUD bell (the toast grows out of it) */}
+            {caretX != null && (
+              <span
+                aria-hidden="true"
+                data-testid="inbox-preview-caret"
+                className="absolute -top-[6px] w-[11px] h-[11px] rotate-45 bg-[#151D2E] border-t border-l border-[#F59E0B]/45 rounded-tl-[3px]"
+                style={{ left: caretX - 5.5 }}
+              />
+            )}
             <span className="w-9 h-9 rounded-full bg-[#1D273D] border border-[#263450] flex items-center justify-center shrink-0">
               <KindIcon kind={item.kind} />
             </span>
@@ -150,14 +183,14 @@ export const InboxPreview: React.FC<InboxPreviewProps> = ({ item, onOpen, onDism
                 </span>
               )}
             </span>
-            {/* subtle arrow pointing down-left: "tap to open the inbox" */}
+            {/* subtle arrow pointing up at the bell: "this landed in your inbox, tap to open" */}
             <motion.span
               aria-hidden="true"
               className="text-[#FBBF24] shrink-0"
-              animate={{ x: [0, -2, 0], y: [0, 2, 0] }}
+              animate={{ y: [0, -2.5, 0] }}
               transition={{ duration: 1.1, repeat: 2, ease: 'easeInOut', delay: 0.35 }}
             >
-              <ArrowDownLeftIcon size={15} />
+              <ArrowUpIcon size={15} />
             </motion.span>
           </motion.button>
         )}
