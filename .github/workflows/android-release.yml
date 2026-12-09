@@ -14,6 +14,9 @@ concurrency:
 
 jobs:
   build:
+    # Releases are published from main only (a manual run on another branch does nothing).
+    # Test APKs for branches: android-test-build.yml (artifact only, no release).
+    if: github.ref == 'refs/heads/main'
     runs-on: ubuntu-latest
     env:
       # Optional store / ad keys (leave unset until you have them; the app degrades gracefully)
