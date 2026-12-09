@@ -37,6 +37,7 @@ import {
   validChannelUsername,
   verifyMyketSignature,
 } from './rewards';
+import { handlePanel } from './admin';
 
 interface RateLimiter {
   limit(opts: { key: string }): Promise<{ success: boolean }>;
@@ -58,6 +59,11 @@ export interface Env {
   TELEGRAM_BOT_TOKEN?: string;
   AI_LIMITER?: RateLimiter;
   AUTH_LIMITER?: RateLimiter;
+  /** Supabase secret key (sb_secret_…): admin panel gateway + server error log only. */
+  SUPABASE_SECRET_KEY?: string;
+  /** Optional HMAC secret for admin panel sessions (default: derived from TOKEN_SECRET). */
+  ADMIN_SESSION_SECRET?: string;
+  ADMIN_LIMITER?: RateLimiter;
 }
 
 /**
@@ -101,7 +107,7 @@ const BUILT_IN_CASES: CaseLike[] = [...MYSTERY_CASES, ...SEASON_TWO_SAMPLE_CASES
 const CORS_HEADERS: Record<string, string> = {
   'Access-Control-Allow-Origin': '*',
   'Access-Control-Allow-Methods': 'GET, POST, PUT, OPTIONS',
-  'Access-Control-Allow-Headers': 'Content-Type, Authorization, X-Admin-Token, If-None-Match, X-Client-Msg-Id, X-ZP-Ts, X-ZP-Nonce, Idempotency-Key',
+  'Access-Control-Allow-Headers': 'Content-Type, Authorization, X-Admin-Token, X-ZP-Admin-Session, If-None-Match, X-Client-Msg-Id, X-ZP-Ts, X-ZP-Nonce, Idempotency-Key',
   'Access-Control-Expose-Headers': 'ETag, X-Request-Id, X-Idempotent-Replay',
   'Access-Control-Max-Age': '86400',
 };
@@ -1484,12 +1490,14 @@ async function handlePurchaseCheck(req: Request, env: Env): Promise<Response> {
 /* ----------------------------------------------------------------------------
  * Router
  * -------------------------------------------------------------------------- */
-export default {
+const router = {
   async fetch(req: Request, env: Env, ctx: ExecutionContext): Promise<Response> {
     if (req.method === 'OPTIONS') return new Response(null, { status: 204, headers: CORS_HEADERS });
     const { pathname } = new URL(req.url);
 
     try {
+      if (pathname.startsWith('/api/panel/')) return handlePanel(req, env, panelDeps(req, env, ctx));
+
       if (pathname === '/' || pathname === '/health') {
         return json(
           {
@@ -1547,7 +1555,91 @@ export default {
       return json({ error: 'not found' }, 404);
     } catch (err) {
       console.error(err);
+      crashDetail.set(req, String((err as Error)?.message ?? err).slice(0, 200));
       return json({ error: 'internal error' }, 500);
     }
+  },
+};
+
+/* ----------------------------------------------------------------------------
+ * Admin panel wiring (worker/src/admin.ts) + server error log (zp_private.error_log)
+ * -------------------------------------------------------------------------- */
+const crashDetail = new WeakMap<Request, string>();
+
+function panelDeps(req: Request, env: Env, ctx: ExecutionContext) {
+  return {
+    supabaseUrl: SUPABASE_URL,
+    verifiedUserId: (jwt: string) => verifiedUserId(env, jwt),
+    cors: CORS_HEADERS,
+    // in-process call of an existing X-Admin-Token route; the token never leaves the Worker
+    forward: (method: 'GET' | 'PUT' | 'POST', path: string, body?: unknown) =>
+      router.fetch(
+        new Request(new URL(path, req.url).toString(), {
+          method,
+          headers: { 'X-Admin-Token': env.ADMIN_TOKEN, 'Content-Type': 'application/json', 'cf-connecting-ip': clientIp(req) },
+          body: body === undefined ? undefined : JSON.stringify(body),
+        }),
+        env,
+        ctx
+      ),
+  };
+}
+
+const LOG_4XX = ['/api/rewards/', '/api/purchases/', '/api/cloud/', '/api/auth/', '/api/panel/'];
+function shouldLog(req: Request, status: number, pathname: string): boolean {
+  if (req.method === 'OPTIONS' || !pathname.startsWith('/api/') || status < 400) return false;
+  if (status >= 500 || status === 429) return true;
+  return LOG_4XX.some((p) => pathname.startsWith(p));
+}
+/** player reward/purchase calls that answer 200 {ok:false,error} (invalid code, restricted …) */
+const LOG_SOFT = ['/api/rewards/redeem', '/api/rewards/telegram/start', '/api/rewards/telegram/claim', '/api/purchases/verify', '/api/purchases/check'];
+function shouldLogSoft(req: Request, status: number, pathname: string): boolean {
+  return req.method === 'POST' && status < 400 && LOG_SOFT.includes(pathname);
+}
+
+async function logServerError(req: Request, res: Response, env: Env, pathname: string): Promise<void> {
+  if (!env.SUPABASE_SECRET_KEY || !env.ADMIN_TOKEN) return;
+  let code: string | null = null;
+  try {
+    const t = await res.text();
+    const j = t.length < 4096 ? (JSON.parse(t) as { error?: unknown; ok?: unknown }) : null;
+    if (j && typeof j.error === 'string') code = j.error.slice(0, 60);
+    if (res.status < 400 && !(j && j.ok === false && code)) return; // soft success: nothing to log
+  } catch {
+    if (res.status < 400) return;
+  }
+  const jwt = bearer(req);
+  const sub = jwt ? jwtSub(jwt) : '';
+  const ip = clientIp(req);
+  const ipHash = ip && ip !== 'unknown' ? (await sha256Hex(`zp-ip:${env.ADMIN_TOKEN.slice(0, 12)}:${ip}`)).slice(0, 12) : null;
+  const detail: Record<string, unknown> = { m: req.method };
+  const crash = crashDetail.get(req);
+  if (crash) detail.err = crash;
+  const row = {
+    source: 'worker',
+    route: pathname.slice(0, 80),
+    status: res.status,
+    code,
+    userId: /^[0-9a-f-]{36}$/i.test(sub) ? sub : null,
+    ipHash,
+    detail,
+  };
+  await fetch(`${SUPABASE_URL}/rest/v1/rpc/zp_srv_log`, {
+    method: 'POST',
+    headers: { apikey: env.SUPABASE_SECRET_KEY, 'Content-Type': 'application/json' },
+    body: JSON.stringify({ p_token: env.ADMIN_TOKEN, p_rows: [row] }),
+  }).catch(() => undefined);
+}
+
+export default {
+  async fetch(req: Request, env: Env, ctx: ExecutionContext): Promise<Response> {
+    const res = await router.fetch(req, env, ctx);
+    try {
+      const { pathname } = new URL(req.url);
+      if (shouldLog(req, res.status, pathname) || shouldLogSoft(req, res.status, pathname)) ctx.waitUntil(logServerError(req, res.clone(), env, pathname).catch(() => undefined));
+    } catch {
+      /* logging never breaks a response */
+    }
+    return res;
   },
 };
