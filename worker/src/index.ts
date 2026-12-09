@@ -31,6 +31,8 @@ export interface Env {
   ADMIN_TOKEN: string;
   /** Public Supabase anon key (Worker secret, not in git) — used for notification RPCs. */
   SUPABASE_ANON_KEY?: string;
+  /** New sb_publishable_... key; preferred over the legacy JWT anon key (docs/key-rotation.md). */
+  SUPABASE_PUBLISHABLE_KEY?: string;
   AI_LIMITER?: RateLimiter;
   AUTH_LIMITER?: RateLimiter;
 }
@@ -766,18 +768,23 @@ function toFaDigits(n: number | string): string {
   return String(n).replace(/[0-9]/g, (d) => '۰۱۲۳۴۵۶۷۸۹'[Number(d)]);
 }
 
+function supabaseKey(env: Env): string {
+  return (env.SUPABASE_PUBLISHABLE_KEY || '').trim() || (env.SUPABASE_ANON_KEY || '').trim();
+}
+
 async function supabaseRpc(env: Env, fn: string, args: Record<string, unknown>, timeoutMs = 6000): Promise<Response> {
-  if (!env.SUPABASE_ANON_KEY) throw new Error('SUPABASE_UNCONFIGURED');
+  const key = supabaseKey(env);
+  if (!key) throw new Error('SUPABASE_UNCONFIGURED');
+  const headers: Record<string, string> = { apikey: key, 'Content-Type': 'application/json' };
+  // Publishable keys are not JWTs: send them only as `apikey` (the gateway maps them to the anon role).
+  // The legacy anon key is a JWT and is also sent as the bearer token.
+  if (key.startsWith('eyJ')) headers.Authorization = `Bearer ${key}`;
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), timeoutMs);
   try {
     return await fetch(`${SUPABASE_URL}/rest/v1/rpc/${fn}`, {
       method: 'POST',
-      headers: {
-        apikey: env.SUPABASE_ANON_KEY,
-        Authorization: `Bearer ${env.SUPABASE_ANON_KEY}`,
-        'Content-Type': 'application/json',
-      },
+      headers,
       body: JSON.stringify(args),
       signal: controller.signal,
     });
@@ -1018,7 +1025,7 @@ export default {
             revision: API_REVISION,
             models: MODEL_CHAIN,
             gemini: Boolean(env.GEMINI_API_KEY),
-            notifications: Boolean(env.SUPABASE_ANON_KEY),
+            notifications: Boolean(supabaseKey(env)),
           },
           200,
           { 'Cache-Control': 'no-store' }

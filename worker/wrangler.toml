@@ -24,4 +24,5 @@ namespace_id = "7002"
 simple = { limit = 20, period = 60 }
 
 # Secrets (set with `wrangler secret put` or the dashboard, never committed):
-#   GEMINI_API_KEY, TOKEN_SECRET, ADMIN_TOKEN
+#   GEMINI_API_KEY, TOKEN_SECRET, ADMIN_TOKEN,
+#   SUPABASE_PUBLISHABLE_KEY (preferred) / SUPABASE_ANON_KEY (legacy fallback), see docs/key-rotation.md
