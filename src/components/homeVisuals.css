@@ -1,0 +1,285 @@
+/* ==========================================================================
+   Home screen visuals (v1.3.0): depth, case mood, calm attention pulses.
+   Rules:
+   - Every keyframe below animates ONLY transform and/or opacity (compositor-only).
+   - Glows are pre-blurred radial-gradient / static box-shadow layers; their blur is
+     never animated (no filter / box-shadow / background-position / size animation).
+   - Every animated element carries .zp-decor so it can be paused (tab hidden / app in
+     background → .zp-home[data-decor='paused']) or frozen (reduced motion).
+   ========================================================================== */
+
+/* ---------- 1. Background depth: slow drifting light glows ---------- */
+.zp-home-bg {
+  position: absolute;
+  inset: 0;
+  overflow: hidden;
+  pointer-events: none;
+  z-index: 0;
+  contain: strict;
+}
+
+.zp-glow {
+  position: absolute;
+  border-radius: 9999px;
+  will-change: transform, opacity;
+  backface-visibility: hidden;
+}
+
+/* misty blue, upper right */
+.zp-glow-a {
+  width: 340px;
+  height: 340px;
+  top: -90px;
+  right: -110px;
+  background: radial-gradient(circle at center, rgba(70, 130, 200, 0.17) 0%, rgba(56, 110, 180, 0.07) 38%, rgba(11, 16, 27, 0) 70%);
+  opacity: 0.85;
+  animation: zpGlowDriftA 30s ease-in-out infinite alternate;
+}
+
+/* faint amber / gold, middle left */
+.zp-glow-b {
+  width: 300px;
+  height: 300px;
+  top: 34%;
+  left: -130px;
+  background: radial-gradient(circle at center, rgba(245, 158, 11, 0.085) 0%, rgba(217, 119, 6, 0.035) 40%, rgba(11, 16, 27, 0) 70%);
+  opacity: 0.8;
+  animation: zpGlowDriftB 38s ease-in-out infinite alternate;
+}
+
+/* cold teal mist, lower right */
+.zp-glow-c {
+  width: 380px;
+  height: 380px;
+  bottom: -120px;
+  right: -140px;
+  background: radial-gradient(circle at center, rgba(20, 150, 170, 0.08) 0%, rgba(38, 80, 130, 0.04) 42%, rgba(11, 16, 27, 0) 70%);
+  opacity: 0.8;
+  animation: zpGlowDriftC 46s ease-in-out infinite alternate;
+}
+
+@keyframes zpGlowDriftA {
+  0% { transform: translate3d(0, 0, 0) scale(1); opacity: 0.7; }
+  50% { transform: translate3d(-46px, 54px, 0) scale(1.06); opacity: 1; }
+  100% { transform: translate3d(-18px, 110px, 0) scale(0.96); opacity: 0.75; }
+}
+@keyframes zpGlowDriftB {
+  0% { transform: translate3d(0, 0, 0) scale(1); opacity: 0.65; }
+  50% { transform: translate3d(60px, -40px, 0) scale(1.08); opacity: 1; }
+  100% { transform: translate3d(30px, 50px, 0) scale(0.95); opacity: 0.7; }
+}
+@keyframes zpGlowDriftC {
+  0% { transform: translate3d(0, 0, 0) scale(1); opacity: 0.7; }
+  50% { transform: translate3d(-50px, -70px, 0) scale(1.05); opacity: 0.95; }
+  100% { transform: translate3d(20px, -130px, 0) scale(1); opacity: 0.7; }
+}
+
+/* ---------- 2. Active case card: mood ring, edge glow, emblem idle ---------- */
+
+/* Static 1px gradient border painted over the card's own border (mask ring, no animation). */
+.zp-case-ring {
+  position: absolute;
+  inset: -1px;
+  border-radius: inherit;
+  padding: 1px;
+  pointer-events: none;
+  background: linear-gradient(
+    150deg,
+    var(--zp-mood-a) 0%,
+    rgba(38, 52, 80, 0) 42%,
+    rgba(38, 52, 80, 0) 58%,
+    var(--zp-mood-b) 100%
+  );
+  -webkit-mask: linear-gradient(#000 0 0) content-box, linear-gradient(#000 0 0);
+  -webkit-mask-composite: xor;
+  mask: linear-gradient(#000 0 0) content-box exclude, linear-gradient(#000 0 0);
+  opacity: 0.8;
+}
+
+/* Soft outer edge glow: the shadow is rasterised once; only opacity breathes. */
+.zp-case-glow {
+  position: absolute;
+  inset: 0;
+  border-radius: inherit;
+  pointer-events: none;
+  box-shadow: 0 0 26px 0 var(--zp-mood-glow), 0 0 2px 0 var(--zp-mood-glow);
+  opacity: 0.7;
+  animation: zpBreathe 6s ease-in-out infinite alternate;
+}
+@keyframes zpBreathe {
+  0% { opacity: 0.45; }
+  100% { opacity: 0.95; }
+}
+
+/* Static halo behind the emblem disc, in the case mood colour. */
+.zp-emblem-halo {
+  position: absolute;
+  inset: -12px;
+  border-radius: 9999px;
+  pointer-events: none;
+  background: radial-gradient(circle closest-side, var(--zp-mood-glow) 62%, rgba(11, 16, 27, 0) 100%);
+}
+
+/* Shimmer: a soft diagonal light passing over the emblem disc once every 7 s. */
+.zp-emblem-shimmer {
+  position: absolute;
+  inset: 0;
+  border-radius: 9999px;
+  overflow: hidden;
+  pointer-events: none;
+}
+.zp-emblem-shimmer > span {
+  position: absolute;
+  top: -10%;
+  bottom: -10%;
+  left: 0;
+  width: 45%;
+  background: linear-gradient(90deg, rgba(248, 250, 252, 0) 0%, rgba(248, 250, 252, 0.16) 50%, rgba(248, 250, 252, 0) 100%);
+  transform: translate3d(-130%, 0, 0) skewX(-18deg);
+  opacity: 0;
+  animation: zpShimmer 7s ease-in-out 1.2s infinite;
+}
+@keyframes zpShimmer {
+  0% { transform: translate3d(-130%, 0, 0) skewX(-18deg); opacity: 0; }
+  3% { opacity: 1; }
+  17% { transform: translate3d(260%, 0, 0) skewX(-18deg); opacity: 0; }
+  100% { transform: translate3d(260%, 0, 0) skewX(-18deg); opacity: 0; }
+}
+
+/* Generic idle motions for case emblems */
+.zp-idle-float { animation: zpIdleFloat 4.5s ease-in-out infinite alternate; }
+@keyframes zpIdleFloat {
+  0% { transform: translate3d(0, 1px, 0); }
+  100% { transform: translate3d(0, -2.5px, 0); }
+}
+.zp-idle-sway { transform-origin: 50% 30%; animation: zpIdleSway 5.5s ease-in-out infinite alternate; }
+@keyframes zpIdleSway {
+  0% { transform: rotate(-3deg); }
+  100% { transform: rotate(3deg); }
+}
+.zp-idle-pulse { animation: zpIdlePulse 3.4s ease-in-out infinite alternate; }
+@keyframes zpIdlePulse {
+  0% { transform: scale(0.985); }
+  100% { transform: scale(1.04); }
+}
+
+/* Rain case: cloud drifts, three drops fall in a staggered, slow loop. */
+.zp-rain {
+  position: relative;
+}
+.zp-rain > .zp-rain-layer {
+  position: absolute;
+  inset: 0;
+}
+.zp-rain-cloud { animation: zpCloudDrift 6s ease-in-out infinite alternate; }
+@keyframes zpCloudDrift {
+  0% { transform: translate3d(1.6px, 0, 0); }
+  100% { transform: translate3d(-1.6px, 0, 0); }
+}
+.zp-rain-drop { animation: zpRainDrop 2.4s cubic-bezier(0.45, 0, 0.7, 1) infinite; }
+.zp-rain-drop-1 { animation-delay: -0.2s; }
+.zp-rain-drop-2 { animation-delay: -1s; }
+.zp-rain-drop-3 { animation-delay: -1.8s; }
+@keyframes zpRainDrop {
+  0% { transform: translate3d(0, -4px, 0); opacity: 0; }
+  22% { opacity: 1; }
+  72% { opacity: 1; }
+  100% { transform: translate3d(0, 5px, 0); opacity: 0; }
+}
+
+/* ---------- 3. Colour variety + calm attention pulses ---------- */
+
+/* Tinted card surfaces. Each tint stop has relative luminance ≤ #151D2E so text contrast
+   is never lower than on the original flat card. */
+.game-card.zp-tone-chest {
+  background-image: linear-gradient(to left, #1F1B25 0%, #151D2E 72%);
+  border-top-color: rgba(251, 191, 36, 0.34);
+}
+.game-card.zp-tone-season {
+  background-image: linear-gradient(to left, #0E1F28 0%, #151D2E 78%);
+  border-top-color: rgba(45, 212, 191, 0.36);
+}
+.game-card.zp-tone-wheel {
+  background-image: linear-gradient(to left, #191B30 0%, #151D2E 78%);
+  border-top-color: rgba(167, 139, 250, 0.32);
+}
+
+/* Small static accent halos behind icons (never behind text) */
+.zp-icon-halo {
+  position: absolute;
+  inset: -8px;
+  border-radius: 9999px;
+  pointer-events: none;
+}
+.zp-icon-halo-violet { background: radial-gradient(circle at center, rgba(167, 139, 250, 0.18) 0%, rgba(11, 16, 27, 0) 68%); }
+
+/* One 1 s soft glow per 7 s cycle (≈15% of the cycle), staggered between elements so
+   at most one thing glows at a time. */
+.zp-pulse-ring,
+.zp-pulse-halo {
+  position: absolute;
+  pointer-events: none;
+  opacity: 0;
+  animation: zpSoftPulse 7s ease-in-out infinite;
+  animation-delay: var(--zp-pulse-delay, 0s);
+}
+.zp-pulse-ring {
+  inset: 0;
+  border-radius: inherit;
+  box-shadow: 0 0 0 1.5px var(--zp-pulse-color), 0 0 16px 2px var(--zp-pulse-color);
+}
+.zp-pulse-halo {
+  inset: -9px;
+  border-radius: 9999px;
+  background: radial-gradient(circle at center, var(--zp-pulse-color) 0%, rgba(11, 16, 27, 0) 66%);
+}
+@keyframes zpSoftPulse {
+  0% { opacity: 0; transform: scale(0.97); }
+  7% { opacity: 1; transform: scale(1); }
+  15% { opacity: 0; transform: scale(1.02); }
+  100% { opacity: 0; transform: scale(1.02); }
+}
+
+/* Chest sparkle badge: slow gentle float instead of a bounce */
+.zp-twinkle { animation: zpTwinkle 3.2s ease-in-out infinite alternate; }
+@keyframes zpTwinkle {
+  0% { transform: translate3d(0, 0, 0) scale(1); }
+  100% { transform: translate3d(0, -2px, 0) scale(1.06); }
+}
+
+/* Lucky wheel emblem when a spin is ready: very slow sway */
+.zp-wheel-sway { animation: zpWheelSway 6s ease-in-out infinite alternate; }
+@keyframes zpWheelSway {
+  0% { transform: rotate(-6deg); }
+  100% { transform: rotate(6deg); }
+}
+
+/* «شروع پرونده»: existing sheen, slowed from 4 s to the shared 7 s cycle and aligned with
+   the CTA glow (delay 2.3 s). */
+.zp-home .sheen-sweep.zp-sheen-calm::after {
+  animation-duration: 7s;
+  animation-delay: 2.3s;
+}
+
+/* ---------- 4/5. Pause + reduced motion ---------- */
+
+/* Tab hidden / app in background: freeze every decorative animation where it is. */
+.zp-home[data-decor='paused'] .zp-decor,
+.zp-home[data-decor='paused'] .zp-decor > span,
+.zp-home[data-decor='paused'] .sheen-sweep::after {
+  animation-play-state: paused !important;
+}
+
+/* OS prefers-reduced-motion or in-game «کاهش حرکت»: decorations become static. */
+@media (prefers-reduced-motion: reduce) {
+  .zp-home .zp-decor,
+  .zp-home .zp-decor > span,
+  .zp-home .sheen-sweep::after {
+    animation: none !important;
+  }
+}
+html[data-reduce-motion='1'] .zp-home .zp-decor,
+html[data-reduce-motion='1'] .zp-home .zp-decor > span,
+html[data-reduce-motion='1'] .zp-home .sheen-sweep::after {
+  animation: none !important;
+}
