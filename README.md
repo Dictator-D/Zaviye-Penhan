@@ -16,16 +16,14 @@
 
 هر پرونده یک ماجرای عجیب است. تو کارآگاهی هستی که با سؤال‌های بله/خیر، سرنخ‌ها و فکر کردن از زاویه‌ای متفاوت، راز ماجرا را کشف می‌کنی.
 
-## ویژگی‌ها
+## ✨ ویژگی‌ها
 - ده‌ها پرونده معمایی روی یک مسیر مارپیچ
 - بازجویی هوشمند با هوش مصنوعی
 - سرنخ، تمرکز، امتیاز و سطح کارآگاهی
 - جایزه روزانه و گردونه شانس
 - ذخیره پیشرفت با حساب گوگل
+- پرونده‌های تازه بدون نیاز به آپدیت اپ
 - کاملاً فارسی
-
-## دانلود
-آخرین APK امضاشده را از بخش [Releases](https://github.com/Dictator-D/Zaviye-Penhan/releases/latest) بگیرید.
 
 </div>
 
@@ -33,31 +31,18 @@
 <img src="docs/screenshot_1_home.png" width="30%"> <img src="docs/screenshot_2_case.png" width="30%"> <img src="docs/screenshot_3_map.png" width="30%">
 </div>
 
----
-
 <div dir="rtl">
 
-## 🛠️ برای توسعه‌دهنده‌ها
+## 🎮 چطور بازی کنم؟
+1. یک پرونده را از روی نقشه انتخاب کن و داستانش را بخوان.
+2. سؤال‌هایت را بپرس؛ جواب فقط «بله»، «خیر» یا «بی‌ربط» است.
+3. هر وقت گیر کردی از سرنخ کمک بگیر و وقتی مطمئن شدی، راز را حدس بزن.
 
-بازی معمایی و کارآگاهی فارسی با بازجویی هوش مصنوعی (Gemini)، ساخته‌شده با React + Vite + Capacitor.
+## 📥 دانلود و نصب
+آخرین نسخه را از بخش [Releases](https://github.com/Dictator-D/Zaviye-Penhan/releases/latest) دانلود کنید (فایل APK)، روی گوشی باز کنید و نصب را تأیید کنید.
 
-### ساختار
-- `src/` — بازی (TypeScript/React)
-- `worker/` — Cloudflare Worker (پراکسی هوش مصنوعی، به‌روزرسانی محتوا از KV، حساب‌ها روی D1)
-- `supabase/` — ورود با گوگل و ذخیره پیشرفت
-- `content/` — اسکریپت‌های انتشار پرونده‌های جدید بدون آپدیت اپ
-- `android/` — پروژه اندروید با تپسل (تبلیغات) و پرداخت درون‌برنامه‌ای مایکت
+---
 
-### اجرا
-```bash
-npm install
-npm run dev
-npm run build && npx cap sync android
-```
-
-### انتشار
-هر پوش به `main` نسخه امضاشده APK/AAB می‌سازد و در بخش [Releases](https://github.com/Dictator-D/Zaviye-Penhan/releases) منتشر می‌کند.
-
-Secrets: `ZAVIYE_KEYSTORE_BASE64`, `ZAVIYE_STORE_PASSWORD`, `ZAVIYE_KEY_PASSWORD`, `ZAVIYE_KEY_ALIAS`, `MYKET_RSA_PUBLIC_KEY`, `TAPSELL_APP_KEY`, `TAPSELL_REWARDED_ZONE_ID`, `TAPSELL_INTERSTITIAL_ZONE_ID`, `SUPABASE_ANON_KEY` — همه کلیدها فقط در GitHub Secrets هستند، نه در کد.
+برای گوشی‌های اندروید ۷ به بالا ساخته شده و هر نسخه جدید به‌صورت امضاشده در Releases منتشر می‌شود.
 
 </div>
