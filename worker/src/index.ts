@@ -11,6 +11,13 @@
  */
 import { MYSTERY_CASES } from '../../src/data/cases';
 import { SEASON_TWO_SAMPLE_CASES } from '../../src/data/seasonTwoCases';
+import {
+  cleanModelText,
+  etagMatches,
+  normaliseInterrogation,
+  normaliseVerdict,
+  validClientMsgId,
+} from './text';
 
 interface RateLimiter {
   limit(opts: { key: string }): Promise<{ success: boolean }>;
@@ -22,13 +29,35 @@ export interface Env {
   GEMINI_API_KEY: string;
   TOKEN_SECRET: string;
   ADMIN_TOKEN: string;
+  /** Public Supabase anon key (Worker secret, not in git) — used for notification RPCs. */
+  SUPABASE_ANON_KEY?: string;
   AI_LIMITER?: RateLimiter;
   AUTH_LIMITER?: RateLimiter;
 }
 
-const MODEL_CHAIN = ['gemini-3.1-flash-lite', 'gemini-2.5-flash', 'gemini-flash-latest'] as const;
+/**
+ * Live-probed 2026-12-09: gemini-2.5-flash now answers HTTP 404 for this key (dead fallback),
+ * gemini-flash-latest is often 503/slow. 3.1-flash-lite with thinkingLevel "low" answers in ~1.7s
+ * instead of ~3-5s with default thinking. A 404/429/5xx moves to the next model instantly.
+ */
+const MODEL_CHAIN = ['gemini-3.1-flash-lite', 'gemini-flash-lite-latest', 'gemini-3-flash-preview', 'gemini-flash-latest'] as const;
 const GEMINI_BASE = 'https://generativelanguage.googleapis.com/v1beta/models';
-const MODEL_TIMEOUT_MS = 8000;
+/** First model gets up to this long; later models share what is left of AI_DEADLINE_MS. */
+const MODEL_TIMEOUT_MS = 6000;
+/**
+ * Whole-request budget for the fallback chain. The shipped client aborts after 9.0s
+ * (interrogate) / 9.5s (verdict), so the Worker must answer (or fail fast with 502,
+ * which makes the client use its offline judge) before that — never 3 x 8s = 24s.
+ */
+const AI_DEADLINE_MS = 8200;
+/** Per-model thinking settings (lower latency for a one-word verdict). Filled after live probing. */
+const MODEL_THINKING: Record<string, Record<string, unknown> | undefined> = {
+  'gemini-3.1-flash-lite': { thinkingLevel: 'low' },
+  'gemini-flash-lite-latest': { thinkingLevel: 'minimal' },
+  'gemini-3-flash-preview': { thinkingLevel: 'minimal' },
+};
+const SUPABASE_URL = 'https://upfacxrhhpjevcreuwft.supabase.co';
+const API_REVISION = '2026-12-09';
 
 const PBKDF2_ITERATIONS = 100_000; // Workers WebCrypto maximum
 const TOKEN_TTL_SEC = 60 * 60 * 24 * 180; // 180 days
@@ -44,7 +73,8 @@ const BUILT_IN_CASES: CaseLike[] = [...MYSTERY_CASES, ...SEASON_TWO_SAMPLE_CASES
 const CORS_HEADERS: Record<string, string> = {
   'Access-Control-Allow-Origin': '*',
   'Access-Control-Allow-Methods': 'GET, POST, PUT, OPTIONS',
-  'Access-Control-Allow-Headers': 'Content-Type, Authorization, X-Admin-Token',
+  'Access-Control-Allow-Headers': 'Content-Type, Authorization, X-Admin-Token, If-None-Match, X-Client-Msg-Id',
+  'Access-Control-Expose-Headers': 'ETag, X-Request-Id, X-Idempotent-Replay',
   'Access-Control-Max-Age': '86400',
 };
 
@@ -174,42 +204,90 @@ function validPassword(p: unknown): p is string {
 /* ----------------------------------------------------------------------------
  * Gemini proxy with automatic fallback chain
  * -------------------------------------------------------------------------- */
-interface GeminiCallResult {
-  text: string;
+interface GeminiCallResult<T> {
+  value: T;
   modelUsed: string;
 }
 
-async function callGeminiWithFallback(
+/**
+ * Calls the model chain until one returns a usable answer (validated by `accept`).
+ * Unparseable / off-schema output moves to the next model instead of silently
+ * becoming a default verdict. The whole chain respects AI_DEADLINE_MS.
+ */
+/** Admin-only probe override (X-Admin-Token + X-Probe header): {"models":[...],"thinking":{...}} */
+interface ProbeOverride {
+  models?: string[];
+  thinking?: Record<string, unknown> | null;
+}
+
+async function callGeminiWithFallback<T>(
   env: Env,
-  body: Record<string, unknown>
-): Promise<GeminiCallResult> {
+  body: Record<string, unknown>,
+  accept: (text: string) => T | null,
+  probe?: ProbeOverride | null
+): Promise<GeminiCallResult<T>> {
   if (!env.GEMINI_API_KEY) throw new Error('GEMINI_KEY_UNCONFIGURED');
+  const startedAt = Date.now();
   let lastError = 'AI_ERROR';
-  for (const model of MODEL_CHAIN) {
+  const chain: readonly string[] = probe?.models?.length ? probe.models : MODEL_CHAIN;
+  const retriedWithoutThinking = new Set<string>();
+  const thinkingOff = new Set<string>();
+  for (let i = 0; i < chain.length; i++) {
+    const model = chain[i];
+    const thinking = thinkingOff.has(model)
+      ? null
+      : probe && 'thinking' in probe
+        ? probe.thinking
+        : MODEL_THINKING[model];
+    const genCfg = (body.generationConfig as Record<string, unknown> | undefined) ?? {};
+    const requestBody = thinking ? { ...body, generationConfig: { ...genCfg, thinkingConfig: thinking } } : body;
+    const remaining = AI_DEADLINE_MS - (Date.now() - startedAt);
+    if (remaining < 700) {
+      lastError = `${model}: deadline`;
+      break;
+    }
+    const budget = i === 0 ? Math.min(MODEL_TIMEOUT_MS, remaining) : remaining;
     const controller = new AbortController();
-    const timer = setTimeout(() => controller.abort(), MODEL_TIMEOUT_MS);
+    const timer = setTimeout(() => controller.abort(), budget);
     try {
       const res = await fetch(`${GEMINI_BASE}/${model}:generateContent`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json', 'x-goog-api-key': env.GEMINI_API_KEY },
-        body: JSON.stringify(body),
+        body: JSON.stringify(requestBody),
         signal: controller.signal,
       });
-      clearTimeout(timer);
       if (!res.ok) {
-        // 429 (rate limit), 5xx, 404 (model unavailable) or any other error -> next model
+        // 429 (rate limit), 5xx, 404 (model unavailable) or any other error -> next model.
+        // A 400 while a thinkingConfig was sent: retry this model once without it.
+        clearTimeout(timer);
         lastError = `${model}: HTTP ${res.status}`;
+        if (res.status === 400 && thinking && !retriedWithoutThinking.has(model)) {
+          retriedWithoutThinking.add(model);
+          thinkingOff.add(model);
+          i--;
+        }
         continue;
       }
+      // the body read is covered by the same timer (a stalled body must not hang the reply)
       const data = (await res.json()) as {
-        candidates?: { content?: { parts?: { text?: string }[] } }[];
+        candidates?: { content?: { parts?: { text?: string; thought?: boolean }[] } }[];
       };
-      const text = (data.candidates?.[0]?.content?.parts ?? []).map((p) => p.text ?? '').join('').trim();
+      clearTimeout(timer);
+      const text = (data.candidates?.[0]?.content?.parts ?? [])
+        .filter((p) => !p.thought)
+        .map((p) => p.text ?? '')
+        .join('')
+        .trim();
       if (!text) {
         lastError = `${model}: empty response`;
         continue;
       }
-      return { text, modelUsed: model };
+      const value = accept(text);
+      if (value === null) {
+        lastError = `${model}: unusable response`;
+        continue;
+      }
+      return { value, modelUsed: model };
     } catch (err) {
       clearTimeout(timer);
       lastError = `${model}: ${err instanceof Error ? err.message : 'network error'}`;
@@ -218,16 +296,22 @@ async function callGeminiWithFallback(
   throw new Error(lastError);
 }
 
+let parsedStagesMemo: { etag: string; stages: CaseLike[] } | null = null;
+
 async function resolveCase(env: Env, caseId: unknown, caseContext: unknown): Promise<CaseLike | null> {
   const id = Number(caseId);
   if (!Number.isInteger(id)) return null;
   const builtIn = BUILT_IN_CASES.find((c) => c.id === id);
   if (builtIn) return builtIn;
 
-  // Stages published online through the KV content manifest
+  // Stages published online through the KV content manifest (parsed once per manifest change)
   try {
-    const manifest = (await env.CONTENT.get(CONTENT_KEY, 'json')) as { stages?: CaseLike[] } | null;
-    const remote = manifest?.stages?.find((s) => s && s.id === id);
+    const m = await loadManifest(env);
+    if (!parsedStagesMemo || parsedStagesMemo.etag !== m.etag) {
+      const manifest = JSON.parse(m.raw) as { stages?: CaseLike[] } | null;
+      parsedStagesMemo = { etag: m.etag, stages: Array.isArray(manifest?.stages) ? manifest!.stages : [] };
+    }
+    const remote = parsedStagesMemo.stages.find((s) => s && s.id === id);
     if (remote && typeof remote.hiddenTruth === 'string') return remote;
   } catch {
     // ignore
@@ -248,20 +332,6 @@ async function resolveCase(env: Env, caseId: unknown, caseContext: unknown): Pro
     };
   }
   return null;
-}
-
-function parseModelJson<T>(text: string): T | null {
-  try {
-    return JSON.parse(text) as T;
-  } catch {
-    const m = text.match(/\{[\s\S]*\}/);
-    if (!m) return null;
-    try {
-      return JSON.parse(m[0]) as T;
-    } catch {
-      return null;
-    }
-  }
 }
 
 const INTERROGATE_SYSTEM = `تو بازپرس ارشد یک بازی کارآگاهی تفکر جانبی به زبان فارسی به نام «زاویه پنهان» هستی.
@@ -285,10 +355,12 @@ const VERDICT_SYSTEM = `تو داور معنایی بازی کارآگاهی ف�
 
 async function handleAiTest(env: Env): Promise<Response> {
   try {
-    const { text, modelUsed } = await callGeminiWithFallback(env, {
-      contents: [{ role: 'user', parts: [{ text: 'فقط کلمه «آماده» را به فارسی برگردان.' }] }],
-    });
-    return json({ ok: true, modelUsed, reply: text.slice(0, 40) || 'آماده' });
+    const { value, modelUsed } = await callGeminiWithFallback(
+      env,
+      { contents: [{ role: 'user', parts: [{ text: 'فقط کلمه «آماده» را به فارسی برگردان.' }] }] },
+      (text) => cleanModelText(text, 40) || null
+    );
+    return json({ ok: true, modelUsed, reply: value || 'آماده' }, 200, { 'Cache-Control': 'no-store' });
   } catch (err) {
     const msg = err instanceof Error ? err.message : 'AI_ERROR';
     if (msg === 'GEMINI_KEY_UNCONFIGURED') {
@@ -298,10 +370,80 @@ async function handleAiTest(env: Env): Promise<Response> {
   }
 }
 
-async function handleInterrogate(req: Request, env: Env): Promise<Response> {
-  const body = await readJson<{ caseId?: unknown; question?: unknown; caseContext?: unknown }>(req);
-  const question = typeof body?.question === 'string' ? body.question.trim() : '';
+/* ----------------------------------------------------------------------------
+ * Chat message envelope + idempotency
+ *
+ * Every AI reply carries (in addition to the fields the shipped v1.2.0 client reads:
+ * verdict/hint/source/modelUsed or solved/warmth/feedback/source/modelUsed):
+ *   id          server message id (uuid)
+ *   clientMsgId echo of the client's id (newer clients send one per question)
+ *   serverTime  ms epoch when the reply was produced (display ordering / timing)
+ *   latencyMs   server-side processing time
+ * When a client retries with the same clientMsgId (weak network), the stored reply is
+ * replayed instead of asking the model again, so a retry never yields a different answer
+ * and never counts twice.
+ * -------------------------------------------------------------------------- */
+function readProbe(req: Request, env: Env): ProbeOverride | null {
+  const raw = req.headers.get('X-Probe');
+  if (!raw || !isAdmin(req, env)) return null;
+  try {
+    return JSON.parse(raw) as ProbeOverride;
+  } catch {
+    return null;
+  }
+}
+
+const IDEMPOTENCY_TTL_MS = 30 * 60 * 1000;
+
+async function readReplay(env: Env, key: string): Promise<Record<string, unknown> | null> {
+  try {
+    const row = await env.DB.prepare('SELECT body, created_at FROM ai_replies WHERE k = ?')
+      .bind(key)
+      .first<{ body: string; created_at: number }>();
+    if (!row || Date.now() - row.created_at > IDEMPOTENCY_TTL_MS) return null;
+    return JSON.parse(row.body) as Record<string, unknown>;
+  } catch {
+    return null;
+  }
+}
+
+function storeReplay(env: Env, ctx: ExecutionContext, key: string, body: Record<string, unknown>): void {
+  const now = Date.now();
+  ctx.waitUntil(
+    (async () => {
+      try {
+        await env.DB.prepare('INSERT OR IGNORE INTO ai_replies (k, body, created_at) VALUES (?, ?, ?)')
+          .bind(key, JSON.stringify(body), now)
+          .run();
+        if (Math.random() < 0.02) {
+          await env.DB.prepare('DELETE FROM ai_replies WHERE created_at < ?').bind(now - IDEMPOTENCY_TTL_MS).run();
+        }
+      } catch {
+        // idempotency is best-effort
+      }
+    })()
+  );
+}
+
+function aiReply(body: Record<string, unknown>, status = 200, replay = false): Response {
+  return json(body, status, {
+    'Cache-Control': 'no-store',
+    'X-Request-Id': String(body.id ?? ''),
+    ...(replay ? { 'X-Idempotent-Replay': '1' } : {}),
+  });
+}
+
+async function handleInterrogate(req: Request, env: Env, ctx: ExecutionContext): Promise<Response> {
+  const startedAt = Date.now();
+  const body = await readJson<{ caseId?: unknown; question?: unknown; caseContext?: unknown; clientMsgId?: unknown }>(req);
+  const question = typeof body?.question === 'string' ? body.question.replace(/\s+/g, ' ').trim() : '';
   if (!body || !question || question.length > 350) return json({ error: 'درخواست نامعتبر است.' }, 400);
+  const clientMsgId = validClientMsgId(body.clientMsgId ?? req.headers.get('X-Client-Msg-Id'));
+  const idemKey = clientMsgId ? `q:${String(body.caseId)}:${clientMsgId}` : null;
+  if (idemKey) {
+    const replay = await readReplay(env, idemKey);
+    if (replay) return aiReply(replay, 200, true);
+  }
   const caseItem = await resolveCase(env, body.caseId, body.caseContext);
   if (!caseItem) return json({ error: 'پرونده مورد نظر یافت نشد.' }, 404);
 
@@ -311,39 +453,65 @@ async function handleInterrogate(req: Request, env: Env): Promise<Response> {
 سؤال بازیکن: ${question}`;
 
   try {
-    const { text, modelUsed } = await callGeminiWithFallback(env, {
-      systemInstruction: { parts: [{ text: INTERROGATE_SYSTEM }] },
-      contents: [{ role: 'user', parts: [{ text: prompt }] }],
-      generationConfig: {
-        responseMimeType: 'application/json',
-        responseSchema: {
-          type: 'OBJECT',
-          properties: {
-            verdict: { type: 'STRING', enum: ['yes', 'no', 'close', 'irrelevant'] },
-            hint: { type: 'STRING' },
+    const { value, modelUsed } = await callGeminiWithFallback(
+      env,
+      {
+        systemInstruction: { parts: [{ text: INTERROGATE_SYSTEM }] },
+        contents: [{ role: 'user', parts: [{ text: prompt }] }],
+        generationConfig: {
+          responseMimeType: 'application/json',
+          responseSchema: {
+            type: 'OBJECT',
+            properties: {
+              verdict: { type: 'STRING', enum: ['yes', 'no', 'close', 'irrelevant'] },
+              hint: { type: 'STRING' },
+            },
+            required: ['verdict', 'hint'],
           },
-          required: ['verdict', 'hint'],
         },
       },
-    });
-    const parsed = parseModelJson<{ verdict?: string; hint?: string }>(text) ?? {};
-    const valid = new Set(['yes', 'no', 'close', 'irrelevant']);
-    return json({
-      verdict: valid.has(parsed.verdict ?? '') ? parsed.verdict : 'irrelevant',
-      hint: (parsed.hint ?? '').trim().slice(0, 140),
+      normaliseInterrogation,
+      readProbe(req, env)
+    );
+    const now = Date.now();
+    const reply: Record<string, unknown> = {
+      verdict: value.verdict,
+      hint: value.hint,
       source: 'gemini',
       modelUsed,
-    });
+      id: crypto.randomUUID(),
+      clientMsgId,
+      serverTime: now,
+      latencyMs: now - startedAt,
+    };
+    if (idemKey) storeReplay(env, ctx, idemKey, reply);
+    return aiReply(reply);
   } catch (err) {
     const msg = err instanceof Error ? err.message : 'AI_ERROR';
-    return json({ error: msg === 'GEMINI_KEY_UNCONFIGURED' ? msg : 'AI_UNAVAILABLE' }, msg === 'GEMINI_KEY_UNCONFIGURED' ? 503 : 502);
+    return json(
+      {
+        error: msg === 'GEMINI_KEY_UNCONFIGURED' ? msg : 'AI_UNAVAILABLE',
+        clientMsgId,
+        serverTime: Date.now(),
+        ...(isAdmin(req, env) ? { detail: msg } : {}),
+      },
+      msg === 'GEMINI_KEY_UNCONFIGURED' ? 503 : 502,
+      { 'Cache-Control': 'no-store' }
+    );
   }
 }
 
-async function handleVerdict(req: Request, env: Env): Promise<Response> {
-  const body = await readJson<{ caseId?: unknown; answer?: unknown; caseContext?: unknown }>(req);
+async function handleVerdict(req: Request, env: Env, ctx: ExecutionContext): Promise<Response> {
+  const startedAt = Date.now();
+  const body = await readJson<{ caseId?: unknown; answer?: unknown; caseContext?: unknown; clientMsgId?: unknown }>(req);
   const answer = typeof body?.answer === 'string' ? body.answer.trim() : '';
   if (!body || !answer || answer.length > 600) return json({ error: 'پاسخ نامعتبر است.' }, 400);
+  const clientMsgId = validClientMsgId(body.clientMsgId ?? req.headers.get('X-Client-Msg-Id'));
+  const idemKey = clientMsgId ? `v:${String(body.caseId)}:${clientMsgId}` : null;
+  if (idemKey) {
+    const replay = await readReplay(env, idemKey);
+    if (replay) return aiReply(replay, 200, true);
+  }
   const caseItem = await resolveCase(env, body.caseId, body.caseContext);
   if (!caseItem) return json({ error: 'پرونده مورد نظر یافت نشد.' }, 404);
 
@@ -353,39 +521,57 @@ async function handleVerdict(req: Request, env: Env): Promise<Response> {
 پاسخ نهایی بازیکن: ${answer}`;
 
   try {
-    const { text, modelUsed } = await callGeminiWithFallback(env, {
-      systemInstruction: { parts: [{ text: VERDICT_SYSTEM }] },
-      contents: [{ role: 'user', parts: [{ text: prompt }] }],
-      generationConfig: {
-        responseMimeType: 'application/json',
-        responseSchema: {
-          type: 'OBJECT',
-          properties: {
-            solved: { type: 'BOOLEAN' },
-            warmth: { type: 'STRING', enum: ['solved', 'hot', 'warm', 'cold'] },
-            feedback: { type: 'STRING' },
+    const { value, modelUsed } = await callGeminiWithFallback(
+      env,
+      {
+        systemInstruction: { parts: [{ text: VERDICT_SYSTEM }] },
+        contents: [{ role: 'user', parts: [{ text: prompt }] }],
+        generationConfig: {
+          responseMimeType: 'application/json',
+          responseSchema: {
+            type: 'OBJECT',
+            properties: {
+              solved: { type: 'BOOLEAN' },
+              warmth: { type: 'STRING', enum: ['solved', 'hot', 'warm', 'cold'] },
+              feedback: { type: 'STRING' },
+            },
+            required: ['solved', 'warmth', 'feedback'],
           },
-          required: ['solved', 'warmth', 'feedback'],
         },
       },
-    });
-    const parsed =
-      parseModelJson<{ solved?: boolean; warmth?: 'solved' | 'hot' | 'warm' | 'cold'; feedback?: string }>(text) ?? {};
-    const solved = Boolean(parsed.solved);
-    return json({
-      solved,
-      warmth: solved ? 'solved' : parsed.warmth && parsed.warmth !== 'solved' ? parsed.warmth : 'cold',
+      normaliseVerdict,
+      readProbe(req, env)
+    );
+    const now = Date.now();
+    const reply: Record<string, unknown> = {
+      solved: value.solved,
+      warmth: value.warmth,
       feedback:
-        (parsed.feedback ?? '').trim().slice(0, 220) ||
-        (solved
+        value.feedback ||
+        (value.solved
           ? `آفرین کارآگاه! حقیقت پنهان: ${caseItem.hiddenTruth}`
           : 'هنوز به هسته اصلی ماجرا نرسیده‌ای؛ زاویه دیگری را امتحان کن.'),
       source: 'gemini',
       modelUsed,
-    });
+      id: crypto.randomUUID(),
+      clientMsgId,
+      serverTime: now,
+      latencyMs: now - startedAt,
+    };
+    if (idemKey) storeReplay(env, ctx, idemKey, reply);
+    return aiReply(reply);
   } catch (err) {
     const msg = err instanceof Error ? err.message : 'AI_ERROR';
-    return json({ error: msg === 'GEMINI_KEY_UNCONFIGURED' ? msg : 'AI_UNAVAILABLE' }, msg === 'GEMINI_KEY_UNCONFIGURED' ? 503 : 502);
+    return json(
+      {
+        error: msg === 'GEMINI_KEY_UNCONFIGURED' ? msg : 'AI_UNAVAILABLE',
+        clientMsgId,
+        serverTime: Date.now(),
+        ...(isAdmin(req, env) ? { detail: msg } : {}),
+      },
+      msg === 'GEMINI_KEY_UNCONFIGURED' ? 503 : 502,
+      { 'Cache-Control': 'no-store' }
+    );
   }
 }
 
@@ -393,26 +579,73 @@ async function handleVerdict(req: Request, env: Env): Promise<Response> {
  * Online content updates (KV)
  * -------------------------------------------------------------------------- */
 const EMPTY_MANIFEST = { version: 1, stages: [] as unknown[] };
+/**
+ * Manifest caching: the WebView HTTP cache keeps it for 5 minutes (unchanged from v1.2.0),
+ * then revalidates with If-None-Match and gets a body-less 304 while nothing changed.
+ * KV reads are edge-cached for 60s (a publish is visible everywhere within ~1 minute).
+ */
+const MANIFEST_CACHE_CONTROL = 'public, max-age=300';
+const KV_CACHE_TTL = 60;
 
-async function handleContentGet(env: Env): Promise<Response> {
-  const raw = await env.CONTENT.get(CONTENT_KEY);
-  return new Response(raw ?? JSON.stringify(EMPTY_MANIFEST), {
+async function sha256Hex(text: string): Promise<string> {
+  const buf = await crypto.subtle.digest('SHA-256', enc.encode(text));
+  return [...new Uint8Array(buf)].map((b) => b.toString(16).padStart(2, '0')).join('');
+}
+
+let manifestMemo: { raw: string; etag: string; version: number } | null = null;
+
+async function loadManifest(env: Env): Promise<{ raw: string; etag: string; version: number }> {
+  const raw = (await env.CONTENT.get(CONTENT_KEY, { cacheTtl: KV_CACHE_TTL })) ?? JSON.stringify(EMPTY_MANIFEST);
+  if (manifestMemo && manifestMemo.raw === raw) return manifestMemo;
+  let version = 1;
+  try {
+    version = Number((JSON.parse(raw) as { version?: number }).version) || 1;
+  } catch {
+    // keep 1
+  }
+  const etag = `"v${version}-${(await sha256Hex(raw)).slice(0, 20)}"`;
+  manifestMemo = { raw, etag, version };
+  return manifestMemo;
+}
+
+function notModified(etag: string, cacheControl: string): Response {
+  return new Response(null, {
+    status: 304,
+    headers: { ETag: etag, 'Cache-Control': cacheControl, ...CORS_HEADERS },
+  });
+}
+
+async function handleContentGet(req: Request, env: Env): Promise<Response> {
+  const m = await loadManifest(env);
+  if (etagMatches(req.headers.get('If-None-Match'), m.etag)) return notModified(m.etag, MANIFEST_CACHE_CONTROL);
+  return new Response(m.raw, {
     status: 200,
     headers: {
       'Content-Type': 'application/json; charset=utf-8',
-      'Cache-Control': 'public, max-age=300',
+      'Cache-Control': MANIFEST_CACHE_CONTROL,
+      ETag: m.etag,
       ...CORS_HEADERS,
     },
   });
 }
 
-async function handleContentVersion(env: Env): Promise<Response> {
-  const manifest = (await env.CONTENT.get(CONTENT_KEY, 'json')) as { version?: number; announcementLabel?: string } | null;
-  return json(
-    { version: manifest?.version ?? 1, announcementLabel: manifest?.announcementLabel ?? null },
-    200,
-    { 'Cache-Control': 'public, max-age=300' }
-  );
+async function handleContentVersion(req: Request, env: Env): Promise<Response> {
+  const m = await loadManifest(env);
+  let announcementLabel: string | null = null;
+  let stageCount = 0;
+  try {
+    const parsed = JSON.parse(m.raw) as { announcementLabel?: string; stages?: unknown[] };
+    announcementLabel = parsed.announcementLabel ?? null;
+    stageCount = Array.isArray(parsed.stages) ? parsed.stages.length : 0;
+  } catch {
+    // ignore
+  }
+  const etag = `"ver-${m.etag.slice(1, -1)}"`;
+  if (etagMatches(req.headers.get('If-None-Match'), etag)) return notModified(etag, 'public, max-age=300');
+  return json({ version: m.version, announcementLabel, etag: m.etag, stageCount }, 200, {
+    'Cache-Control': 'public, max-age=300',
+    ETag: etag,
+  });
 }
 
 function isAdmin(req: Request, env: Env): boolean {
@@ -434,20 +667,171 @@ function validStage(s: unknown): boolean {
   );
 }
 
-async function handleContentPut(req: Request, env: Env): Promise<Response> {
+async function handleContentPut(req: Request, env: Env, ctx: ExecutionContext): Promise<Response> {
   if (!isAdmin(req, env)) return json({ error: 'unauthorized' }, 401);
-  const body = await readJson<{ version?: number; stages?: unknown[] }>(req, 2 * 1024 * 1024);
+  const url = new URL(req.url);
+  const body = await readJson<{ version?: number; stages?: unknown[]; announcementLabel?: string; seasonTwoTitle?: string }>(
+    req,
+    2 * 1024 * 1024
+  );
   if (!body || typeof body.version !== 'number' || !Array.isArray(body.stages)) {
     return json({ error: 'manifest must include numeric version and stages[]' }, 400);
   }
   const bad = body.stages.findIndex((s) => !validStage(s));
   if (bad !== -1) return json({ error: `stage #${bad} is invalid (needs id,title,narrative,hiddenTruth,5 clues)` }, 400);
-  const current = (await env.CONTENT.get(CONTENT_KEY, 'json')) as { version?: number } | null;
+  const current = (await env.CONTENT.get(CONTENT_KEY, 'json')) as { version?: number; stages?: { id?: number }[] } | null;
   if (current?.version && body.version <= current.version) {
     return json({ error: `version must be greater than current (${current.version})` }, 409);
   }
   await env.CONTENT.put(CONTENT_KEY, JSON.stringify(body));
-  return json({ ok: true, version: body.version, stages: body.stages.length });
+  manifestMemo = null;
+
+  // Automatic broadcast notification for the new content version (?notify=0 to skip).
+  let notification: unknown = 'skipped';
+  if (url.searchParams.get('notify') !== '0') {
+    const previousIds = new Set((current?.stages ?? []).map((st) => st?.id));
+    const added = body.stages.filter((st) => !previousIds.has((st as { id: number }).id)).length;
+    const label = (body.announcementLabel || body.seasonTwoTitle || '').trim();
+    const title = added > 0 ? 'پرونده‌های تازه رسید' : 'به‌روزرسانی پرونده‌ها';
+    const text =
+      added > 0
+        ? `${toFaDigits(added)} پرونده تازه${label ? ` در «${label}»` : ''} آماده بازجویی است.`
+        : `پرونده‌ها${label ? ` در «${label}»` : ''} به‌روزرسانی شد.`;
+    notification = await adminNotify(env, {
+      title,
+      body: text,
+      kind: 'case',
+      payload: { version: body.version, added, stageIds: body.stages.map((st) => (st as { id: number }).id) },
+      refKey: `manifest:${body.version}`,
+    });
+  }
+  return json({ ok: true, version: body.version, stages: body.stages.length, notification });
+}
+
+/* ----------------------------------------------------------------------------
+ * Notification inbox (Supabase table public.notifications, see docs/notifications.md)
+ * -------------------------------------------------------------------------- */
+function toFaDigits(n: number | string): string {
+  return String(n).replace(/[0-9]/g, (d) => '۰۱۲۳۴۵۶۷۸۹'[Number(d)]);
+}
+
+async function supabaseRpc(env: Env, fn: string, args: Record<string, unknown>, timeoutMs = 6000): Promise<Response> {
+  if (!env.SUPABASE_ANON_KEY) throw new Error('SUPABASE_UNCONFIGURED');
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), timeoutMs);
+  try {
+    return await fetch(`${SUPABASE_URL}/rest/v1/rpc/${fn}`, {
+      method: 'POST',
+      headers: {
+        apikey: env.SUPABASE_ANON_KEY,
+        Authorization: `Bearer ${env.SUPABASE_ANON_KEY}`,
+        'Content-Type': 'application/json',
+      },
+      body: JSON.stringify(args),
+      signal: controller.signal,
+    });
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+interface NotifyInput {
+  title: string;
+  body?: string;
+  kind?: string;
+  userId?: string | null;
+  payload?: Record<string, unknown>;
+  refKey?: string | null;
+  startsAt?: string | null;
+  expiresAt?: string | null;
+}
+
+async function adminNotify(env: Env, n: NotifyInput): Promise<unknown> {
+  try {
+    const res = await supabaseRpc(env, 'zp_admin_notify', {
+      p_token: env.ADMIN_TOKEN,
+      p_title: n.title,
+      p_body: n.body ?? '',
+      p_kind: n.kind ?? 'system',
+      p_user_id: n.userId ?? null,
+      p_payload: n.payload ?? {},
+      p_ref_key: n.refKey ?? null,
+      p_starts_at: n.startsAt ?? null,
+      p_expires_at: n.expiresAt ?? null,
+    });
+    const data = (await res.json().catch(() => null)) as unknown;
+    return res.ok ? data : { ok: false, status: res.status, error: data };
+  } catch (err) {
+    return { ok: false, error: err instanceof Error ? err.message : 'notify_failed' };
+  }
+}
+
+const NOTIFICATION_KINDS = new Set(['coin', 'case', 'system', 'event', 'message']);
+
+async function handleAdminNotify(req: Request, env: Env): Promise<Response> {
+  if (!isAdmin(req, env)) return json({ error: 'unauthorized' }, 401);
+  const b = await readJson<Record<string, unknown>>(req);
+  const title = typeof b?.title === 'string' ? b.title.trim() : '';
+  if (!b || !title || title.length > 120) return json({ error: 'title (1..120 chars) is required' }, 400);
+  const kind = typeof b.kind === 'string' ? b.kind : 'system';
+  if (!NOTIFICATION_KINDS.has(kind)) return json({ error: `kind must be one of ${[...NOTIFICATION_KINDS].join(', ')}` }, 400);
+  const userId = typeof b.userId === 'string' && /^[0-9a-f-]{36}$/i.test(b.userId) ? b.userId : null;
+  if (b.userId != null && !userId) return json({ error: 'userId must be a uuid or omitted (broadcast)' }, 400);
+  const result = await adminNotify(env, {
+    title,
+    body: typeof b.body === 'string' ? b.body : '',
+    kind,
+    userId,
+    payload: b.payload && typeof b.payload === 'object' ? (b.payload as Record<string, unknown>) : {},
+    refKey: typeof b.refKey === 'string' ? b.refKey : null,
+    startsAt: typeof b.startsAt === 'string' ? b.startsAt : null,
+    expiresAt: typeof b.expiresAt === 'string' ? b.expiresAt : null,
+  });
+  const ok = Boolean(result && typeof result === 'object' && (result as { ok?: boolean }).ok);
+  return json(result ?? { ok: false }, ok ? 200 : 502);
+}
+
+/**
+ * Broadcast-only feed for signed-out players: GET /api/notifications/broadcast?since=&since_id=
+ * Same JSON shape as the zp_notifications_sync RPC. ETag/304 + a short in-isolate memo so
+ * many signed-out clients do not each hit the database.
+ */
+const broadcastMemo = new Map<string, { at: number; body: string; etag: string }>();
+const BROADCAST_MEMO_MS = 30_000;
+
+async function handleBroadcast(req: Request, env: Env): Promise<Response> {
+  const url = new URL(req.url);
+  const since = url.searchParams.get('since');
+  const sinceId = Number(url.searchParams.get('since_id') ?? '0');
+  if (since && Number.isNaN(Date.parse(since))) return json({ error: 'bad since' }, 400);
+  const key = `${since ?? ''}|${Number.isFinite(sinceId) ? sinceId : 0}`;
+  const cacheControl = 'public, max-age=60';
+  let hit = broadcastMemo.get(key);
+  if (!hit || Date.now() - hit.at > BROADCAST_MEMO_MS) {
+    let res: Response;
+    try {
+      res = await supabaseRpc(env, 'zp_notifications_sync', {
+        p_since: since || null,
+        p_since_id: Number.isFinite(sinceId) ? sinceId : 0,
+        p_limit: 50,
+      });
+    } catch {
+      return json({ error: 'notifications_unavailable' }, 503, { 'Cache-Control': 'no-store' });
+    }
+    if (!res.ok) return json({ error: 'notifications_unavailable' }, 503, { 'Cache-Control': 'no-store' });
+    const data = (await res.json()) as Record<string, unknown>;
+    // stable body for ETag: drop the per-request server_time
+    const stable = JSON.stringify({ ...data, server_time: undefined });
+    const etag = `"nb-${(await sha256Hex(stable)).slice(0, 20)}"`;
+    hit = { at: Date.now(), body: JSON.stringify(data), etag };
+    if (broadcastMemo.size > 200) broadcastMemo.clear();
+    broadcastMemo.set(key, hit);
+  }
+  if (etagMatches(req.headers.get('If-None-Match'), hit.etag)) return notModified(hit.etag, cacheControl);
+  return new Response(hit.body, {
+    status: 200,
+    headers: { 'Content-Type': 'application/json; charset=utf-8', 'Cache-Control': cacheControl, ETag: hit.etag, ...CORS_HEADERS },
+  });
 }
 
 /* ----------------------------------------------------------------------------
@@ -570,13 +954,24 @@ async function handleCloudGet(req: Request, env: Env): Promise<Response> {
  * Router
  * -------------------------------------------------------------------------- */
 export default {
-  async fetch(req: Request, env: Env): Promise<Response> {
+  async fetch(req: Request, env: Env, ctx: ExecutionContext): Promise<Response> {
     if (req.method === 'OPTIONS') return new Response(null, { status: 204, headers: CORS_HEADERS });
     const { pathname } = new URL(req.url);
 
     try {
       if (pathname === '/' || pathname === '/health') {
-        return json({ ok: true, service: 'zaviye-penhan-api', models: MODEL_CHAIN, gemini: Boolean(env.GEMINI_API_KEY) });
+        return json(
+          {
+            ok: true,
+            service: 'zaviye-penhan-api',
+            revision: API_REVISION,
+            models: MODEL_CHAIN,
+            gemini: Boolean(env.GEMINI_API_KEY),
+            notifications: Boolean(env.SUPABASE_ANON_KEY),
+          },
+          200,
+          { 'Cache-Control': 'no-store' }
+        );
       }
 
       if (pathname.startsWith('/api/ai/')) {
@@ -585,13 +980,16 @@ export default {
           return json({ error: 'RATE_LIMITED' }, 429);
         }
         if (pathname === '/api/ai/test') return handleAiTest(env);
-        if (pathname === '/api/ai/interrogate') return handleInterrogate(req, env);
-        if (pathname === '/api/ai/verdict') return handleVerdict(req, env);
+        if (pathname === '/api/ai/interrogate') return handleInterrogate(req, env, ctx);
+        if (pathname === '/api/ai/verdict') return handleVerdict(req, env, ctx);
       }
 
-      if (pathname === '/api/content/manifest' && req.method === 'GET') return handleContentGet(env);
-      if (pathname === '/api/content/version' && req.method === 'GET') return handleContentVersion(env);
-      if (pathname === '/api/content/manifest' && req.method === 'PUT') return handleContentPut(req, env);
+      if (pathname === '/api/content/manifest' && req.method === 'GET') return handleContentGet(req, env);
+      if (pathname === '/api/content/version' && req.method === 'GET') return handleContentVersion(req, env);
+      if (pathname === '/api/content/manifest' && req.method === 'PUT') return handleContentPut(req, env, ctx);
+
+      if (pathname === '/api/notifications/broadcast' && req.method === 'GET') return handleBroadcast(req, env);
+      if (pathname === '/api/admin/notify' && req.method === 'POST') return handleAdminNotify(req, env);
 
       if (pathname === '/api/auth/register' && req.method === 'POST') return handleRegister(req, env);
       if (pathname === '/api/auth/login' && req.method === 'POST') return handleLogin(req, env);

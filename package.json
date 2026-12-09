@@ -10,7 +10,8 @@
     "preview": "vite preview",
     "clean": "rm -rf dist server.js",
     "lint": "tsc --noEmit",
-    "test": "tsx --test src/logic/*.test.ts src/services/*.test.ts",
+    "test": "tsx --test src/logic/*.test.ts src/services/*.test.ts worker/src/*.test.ts",
+    "lint:worker": "tsc -p worker/tsconfig.json",
     "cap:sync": "cap sync android"
   },
   "dependencies": {
@@ -33,6 +34,7 @@
   },
   "devDependencies": {
     "@capacitor/cli": "^7.6.11",
+    "@cloudflare/workers-types": "^5.20261207.1",
     "@types/express": "^4.17.21",
     "@types/node": "^22.14.0",
     "@types/react": "^19.3.0",
