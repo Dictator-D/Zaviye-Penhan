@@ -209,46 +209,38 @@ interface GeminiCallResult<T> {
   modelUsed: string;
 }
 
-/**
- * Calls the model chain until one returns a usable answer (validated by `accept`).
- * Unparseable / off-schema output moves to the next model instead of silently
- * becoming a default verdict. The whole chain respects AI_DEADLINE_MS.
- */
 /** Admin-only probe override (X-Admin-Token + X-Probe header): {"models":[...],"thinking":{...}} */
 interface ProbeOverride {
   models?: string[];
   thinking?: Record<string, unknown> | null;
 }
 
-async function callGeminiWithFallback<T>(
+/** If the first model has not answered after this long, the next model is started in parallel. */
+const HEDGE_AFTER_MS = 2800;
+
+class ModelError extends Error {}
+
+/** One model call (headers + body under one timer). Retries once without thinkingConfig on HTTP 400. */
+async function callOneModel<T>(
   env: Env,
+  model: string,
   body: Record<string, unknown>,
   accept: (text: string) => T | null,
-  probe?: ProbeOverride | null
-): Promise<GeminiCallResult<T>> {
-  if (!env.GEMINI_API_KEY) throw new Error('GEMINI_KEY_UNCONFIGURED');
+  thinking: Record<string, unknown> | null | undefined,
+  budgetMs: number,
+  outer: AbortSignal
+): Promise<T> {
   const startedAt = Date.now();
-  let lastError = 'AI_ERROR';
-  const chain: readonly string[] = probe?.models?.length ? probe.models : MODEL_CHAIN;
-  const retriedWithoutThinking = new Set<string>();
-  const thinkingOff = new Set<string>();
-  for (let i = 0; i < chain.length; i++) {
-    const model = chain[i];
-    const thinking = thinkingOff.has(model)
-      ? null
-      : probe && 'thinking' in probe
-        ? probe.thinking
-        : MODEL_THINKING[model];
-    const genCfg = (body.generationConfig as Record<string, unknown> | undefined) ?? {};
-    const requestBody = thinking ? { ...body, generationConfig: { ...genCfg, thinkingConfig: thinking } } : body;
-    const remaining = AI_DEADLINE_MS - (Date.now() - startedAt);
-    if (remaining < 700) {
-      lastError = `${model}: deadline`;
-      break;
-    }
-    const budget = i === 0 ? Math.min(MODEL_TIMEOUT_MS, remaining) : remaining;
+  let useThinking = thinking;
+  for (let attempt = 0; attempt < 2; attempt++) {
+    const remaining = budgetMs - (Date.now() - startedAt);
+    if (remaining < 300) throw new ModelError(`${model}: deadline`);
     const controller = new AbortController();
-    const timer = setTimeout(() => controller.abort(), budget);
+    const onOuter = () => controller.abort();
+    outer.addEventListener('abort', onOuter);
+    const timer = setTimeout(() => controller.abort(), remaining);
+    const genCfg = (body.generationConfig as Record<string, unknown> | undefined) ?? {};
+    const requestBody = useThinking ? { ...body, generationConfig: { ...genCfg, thinkingConfig: useThinking } } : body;
     try {
       const res = await fetch(`${GEMINI_BASE}/${model}:generateContent`, {
         method: 'POST',
@@ -257,43 +249,102 @@ async function callGeminiWithFallback<T>(
         signal: controller.signal,
       });
       if (!res.ok) {
-        // 429 (rate limit), 5xx, 404 (model unavailable) or any other error -> next model.
-        // A 400 while a thinkingConfig was sent: retry this model once without it.
-        clearTimeout(timer);
-        lastError = `${model}: HTTP ${res.status}`;
-        if (res.status === 400 && thinking && !retriedWithoutThinking.has(model)) {
-          retriedWithoutThinking.add(model);
-          thinkingOff.add(model);
-          i--;
+        // a 400 while a thinkingConfig was sent: this model may not support it -> retry without
+        if (res.status === 400 && useThinking && attempt === 0) {
+          useThinking = null;
+          continue;
         }
-        continue;
+        // 404 (model gone), 429 (quota), 5xx (overloaded) -> next model
+        throw new ModelError(`${model}: HTTP ${res.status}`);
       }
       // the body read is covered by the same timer (a stalled body must not hang the reply)
       const data = (await res.json()) as {
         candidates?: { content?: { parts?: { text?: string; thought?: boolean }[] } }[];
       };
-      clearTimeout(timer);
       const text = (data.candidates?.[0]?.content?.parts ?? [])
         .filter((p) => !p.thought)
         .map((p) => p.text ?? '')
         .join('')
         .trim();
-      if (!text) {
-        lastError = `${model}: empty response`;
-        continue;
-      }
+      if (!text) throw new ModelError(`${model}: empty response`);
       const value = accept(text);
-      if (value === null) {
-        lastError = `${model}: unusable response`;
-        continue;
-      }
-      return { value, modelUsed: model };
+      if (value === null) throw new ModelError(`${model}: unusable response`);
+      return value;
     } catch (err) {
+      if (err instanceof ModelError) throw err;
+      throw new ModelError(`${model}: ${err instanceof Error ? err.message : 'network error'}`);
+    } finally {
       clearTimeout(timer);
-      lastError = `${model}: ${err instanceof Error ? err.message : 'network error'}`;
+      outer.removeEventListener('abort', onOuter);
     }
   }
-  throw new Error(lastError);
+  throw new ModelError(`${model}: failed`);
+}
+
+/**
+ * Calls the model chain until one returns a usable answer (validated by `accept`).
+ *  - unparseable / off-schema output moves to the next model (never a silent default verdict)
+ *  - a failing model hands over to the next one immediately
+ *  - hedging: if the first model is still silent after HEDGE_AFTER_MS, the next model starts in
+ *    parallel and the first usable answer wins (the loser is aborted). This cuts the tail
+ *    latency when Google's primary model is overloaded (observed 2026-12-09: 3-6 s, 503s).
+ *  - the whole chain respects AI_DEADLINE_MS (the shipped client aborts at 9 s)
+ */
+async function callGeminiWithFallback<T>(
+  env: Env,
+  body: Record<string, unknown>,
+  accept: (text: string) => T | null,
+  probe?: ProbeOverride | null
+): Promise<GeminiCallResult<T>> {
+  if (!env.GEMINI_API_KEY) throw new Error('GEMINI_KEY_UNCONFIGURED');
+  const startedAt = Date.now();
+  const chain: readonly string[] = probe?.models?.length ? probe.models : MODEL_CHAIN;
+  const all = new AbortController();
+
+  return new Promise<GeminiCallResult<T>>((resolve, reject) => {
+    let next = 0;
+    let active = 0;
+    let done = false;
+    let lastError = 'AI_ERROR';
+    let hedgeTimer: ReturnType<typeof setTimeout> | null = null;
+
+    const finish = (fn: () => void) => {
+      if (done) return;
+      done = true;
+      if (hedgeTimer) clearTimeout(hedgeTimer);
+      all.abort();
+      fn();
+    };
+
+    const launch = () => {
+      if (done) return;
+      const remaining = AI_DEADLINE_MS - (Date.now() - startedAt);
+      if (next >= chain.length || remaining < 700) {
+        if (active === 0) finish(() => reject(new Error(lastError)));
+        return;
+      }
+      const index = next++;
+      const model = chain[index];
+      const thinking = probe && 'thinking' in probe ? probe.thinking : MODEL_THINKING[model];
+      const budget = index === 0 ? Math.min(MODEL_TIMEOUT_MS, remaining) : remaining;
+      active++;
+      callOneModel(env, model, body, accept, thinking, budget, all.signal).then(
+        (value) => finish(() => resolve({ value, modelUsed: model })),
+        (err) => {
+          active--;
+          lastError = err instanceof Error ? err.message : String(err);
+          launch();
+        }
+      );
+      if (index === 0 && chain.length > 1) {
+        hedgeTimer = setTimeout(() => {
+          if (!done && active > 0 && next === 1) launch();
+        }, HEDGE_AFTER_MS);
+      }
+    };
+
+    launch();
+  });
 }
 
 let parsedStagesMemo: { etag: string; stages: CaseLike[] } | null = null;

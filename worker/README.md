@@ -5,7 +5,7 @@ Live URL: https://zaviye-penhan-api.hh09981960321.workers.dev
 | Route | Method | What |
 |---|---|---|
 | `/health` | GET | status, revision, whether the Gemini / notification secrets are set |
-| `/api/ai/test`, `/api/ai/interrogate`, `/api/ai/verdict` | POST | Gemini proxy, fallback chain `gemini-3.1-flash-lite` → `gemini-flash-lite-latest` → `gemini-3-flash-preview` → `gemini-flash-latest` (any 404 / 429 / 5xx / timeout / off-schema reply moves to the next model; whole chain capped at 8.2 s) |
+| `/api/ai/test`, `/api/ai/interrogate`, `/api/ai/verdict` | POST | Gemini proxy, fallback chain `gemini-3.1-flash-lite` → `gemini-flash-lite-latest` → `gemini-3-flash-preview` → `gemini-flash-latest` (any 404 / 429 / 5xx / timeout / off-schema reply moves to the next model; if the first model is silent for 2.8 s the next one is started in parallel and the first valid answer wins; whole chain capped at 8.2 s) |
 | `/api/content/manifest` | GET | online stages/seasons manifest (KV) read by the game on launch — `ETag` + `If-None-Match` → `304` |
 | `/api/content/version` | GET | lightweight version check used by the Android notification worker (`ETag`/`304`) |
 | `/api/notifications/broadcast` | GET | broadcast notifications for signed-out players (`?since=&since_id=`, `ETag`/`304`) |
