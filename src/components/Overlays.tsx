@@ -1,4 +1,5 @@
-import React, { useEffect, useState } from 'react';
+import React, { useEffect, useRef, useState } from 'react';
+import { formatPlayerNo } from '../logic/social';
 import { AnimatePresence, motion } from 'motion/react';
 import { DAILY_CHEST_REWARDS } from '../data/cases';
 import {
@@ -16,6 +17,7 @@ import type {
 } from '../types/game';
 import {
   CheckIcon,
+  CopyIcon,
   ChevronDownIcon,
   ClapperboardIcon,
   ChevronLeftIcon,
@@ -217,6 +219,10 @@ interface ProfileSettingsModalProps {
   onResetProgress: () => void;
   /** 1.3.3: opens «پروفایل من» (username + avatar) */
   onEditProfile?: () => void;
+  /** 1.3.3: the signed-in player's numeric id (null = signed out / not loaded yet) */
+  playerNo?: number | null;
+  /** 1.3.3: opens «دوستان و اتاق بازی» */
+  onOpenSocial?: () => void;
   onClose: () => void;
 }
 
@@ -246,9 +252,45 @@ export const ProfileSettingsModal: React.FC<ProfileSettingsModalProps> = ({
   onOpenSettings,
   onResetProgress,
   onEditProfile,
+  playerNo = null,
+  onOpenSocial,
   onClose,
 }) => {
   const profile = useLocalProfile();
+  const [idCopied, setIdCopied] = useState(false);
+  const idCopyTimer = useRef<number | null>(null);
+  useEffect(
+    () => () => {
+      if (idCopyTimer.current) window.clearTimeout(idCopyTimer.current);
+    },
+    []
+  );
+  const handleCopyPlayerNo = async () => {
+    if (!playerNo) return;
+    soundEngine.playClick();
+    let ok = false;
+    try {
+      await navigator.clipboard.writeText(String(playerNo));
+      ok = true;
+    } catch {
+      try {
+        const ta = document.createElement('textarea');
+        ta.value = String(playerNo);
+        ta.style.position = 'fixed';
+        ta.style.opacity = '0';
+        document.body.appendChild(ta);
+        ta.select();
+        ok = document.execCommand('copy');
+        document.body.removeChild(ta);
+      } catch {
+        ok = false;
+      }
+    }
+    if (!ok) return;
+    setIdCopied(true);
+    if (idCopyTimer.current) window.clearTimeout(idCopyTimer.current);
+    idCopyTimer.current = window.setTimeout(() => setIdCopied(false), 1600);
+  };
   const [testing, setTesting] = useState(false);
   const [testResult, setTestResult] = useState<{ ok: boolean; message: string } | null>(null);
   const [confirmReset, setConfirmReset] = useState(false);
@@ -378,6 +420,37 @@ export const ProfileSettingsModal: React.FC<ProfileSettingsModalProps> = ({
               <span className="text-[11px] font-bold text-[#94A3B8]">وضعیت لامپ‌های تمرکز</span>
               <FocusBulbCapsule hearts={state.hearts} maxHearts={state.maxHearts} size="sm" />
             </div>
+
+            {/* 1.3.3: numeric player id + copy, friends & co-op rooms */}
+            {playerNo ? (
+              <div className="flex items-center justify-between gap-2 pt-1">
+                <span className="text-[11px] font-bold text-[#94A3B8]">شناسه بازیکن</span>
+                <button
+                  type="button"
+                  data-testid="profile-player-id-copy"
+                  onClick={() => void handleCopyPlayerNo()}
+                  aria-label="کپی شناسه بازیکن"
+                  className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full bg-[#151D2E] border border-[#263450] text-[12px] font-black text-[#FBBF24] tabular-nums cursor-pointer active:scale-95 transition-transform"
+                >
+                  <span dir="ltr" data-testid="profile-player-id">{toPersianDigits(formatPlayerNo(playerNo))}</span>
+                  {idCopied ? <CheckIcon size={12} className="text-[#2DD4BF]" /> : <CopyIcon size={12} className="text-[#94A3B8]" />}
+                  <span className={`text-[10px] font-bold ${idCopied ? 'text-[#2DD4BF]' : 'text-[#94A3B8]'}`}>{idCopied ? 'کپی شد' : 'کپی'}</span>
+                </button>
+              </div>
+            ) : null}
+            {onOpenSocial && (
+              <button
+                type="button"
+                data-testid="profile-open-social"
+                onClick={() => {
+                  soundEngine.playClick();
+                  onOpenSocial();
+                }}
+                className="btn-3d btn-3d-mint w-full h-[42px] rounded-[14px] text-xs font-black cursor-pointer"
+              >
+                دوستان و اتاق بازی
+              </button>
+            )}
           </div>
 
           {/* Account & Cloud Save Card ("حساب کاربری و ذخیره ابری") */}

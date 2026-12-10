@@ -65,3 +65,18 @@ curl -s "$API/api/app/config"
 Only raise `minVersionCode` / `latestVersionCode` once Myket has **approved and published** that
 versionCode, otherwise players are sent to a store page that still has the old build.
 v1.2.0 (versionCode 3) has no gate code at all; the gate works from the first build that contains it.
+
+## 1.3.3: release.json (single source of the newest version's info)
+
+`release.json` (repo root) holds `versionCode`, `versionName`, `changelog`, `storeUrl`, `storeDeepLink`, `message`,
+`storePublished`. The Worker bundles it (rev 2026-12-10-v133-r2+) and merges it into `/api/app/config`
+(`latestVersionCode`, `latestVersionName`, `changelog`, soft message, store link) **only after the store publish**:
+either `storePublished: true` in release.json (needs a Worker deploy) or, without a deploy,
+
+```bash
+curl -X PUT "$API/api/app/config" -H "X-Admin-Token: $TOKEN" -H "Content-Type: application/json" -d '{"publishedVersionCode":7}'
+```
+
+It never lowers an admin `latestVersionCode` and never touches `minVersionCode` (the hard gate stays manual), so a
+forced lock can never happen automatically. Older apps (1.2.0–1.3.2) read the same fields as before.
+`src/logic/releaseInfo.test.ts` checks release.json and that `android/app/build.gradle` matches it.

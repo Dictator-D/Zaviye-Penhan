@@ -148,6 +148,8 @@ import { getSupabase, setClientContext } from './services/supabaseClient';
 import { notePlayActivity, notePlaySolved } from './services/playSession';
 import { getNativeVersionCode } from './native/androidBridges';
 import { ProfileEditModal } from './components/ProfileEditModal';
+import { SocialModal } from './components/SocialModal';
+import { clearCachedSocial, fetchSocialState, readCachedSocial } from './services/socialApi';
 import {
   SKIP_ADS_REQUIRED,
   SKIP_AD_PLACEMENT,
@@ -230,6 +232,9 @@ export default function App() {
   const [openCaseId, setOpenCaseId] = useState<number | null>(null);
   const [tutorialOpen, setTutorialOpen] = useState(false);
   const [profileModalOpen, setProfileModalOpen] = useState(false);
+  // 1.3.3: friends + co-op rooms sheet, and the player's numeric id shown on the profile card
+  const [socialOpen, setSocialOpen] = useState(false);
+  const [playerNo, setPlayerNo] = useState<number | null>(() => readCachedSocial().meNo);
   const [profileEditOpen, setProfileEditOpen] = useState(false);
   const [deviceSettings, setDeviceSettings] = useState<DeviceSettings>(() => loadDeviceSettings());
   const [appVersion, setAppVersion] = useState<string>(() =>
@@ -434,6 +439,20 @@ export default function App() {
       alive = false;
     };
   }, [activeTab, accountSession?.userId]);
+
+  // 1.3.3: numeric player id for the profile card (cached; refreshed when the account changes)
+  useEffect(() => {
+    if (!accountSession) return;
+    let alive = true;
+    fetchSocialState()
+      .then((r) => {
+        if (alive && 'state' in r && r.state.meNo) setPlayerNo(r.state.meNo);
+      })
+      .catch(() => {});
+    return () => {
+      alive = false;
+    };
+  }, [accountSession?.userId]);
 
   // v1.3.0: reward config (Telegram channel card on/off) + pending Myket receipts
   useEffect(() => {
@@ -1417,8 +1436,18 @@ export default function App() {
     }
   };
 
+  /** 1.3.3: a co-op room was solved: collect the server's capped co-op bonus (coin grants) */
+  const handleCoopSolved = useCallback(() => {
+    window.setTimeout(() => {
+      collectServerRewards('background').catch(() => {});
+    }, 800);
+  }, [collectServerRewards]);
+
   const handleLogoutAccount = () => {
     logoutCloudAccount().catch(() => {});
+    clearCachedSocial();
+    setPlayerNo(null);
+    setSocialOpen(false);
     clearSpendQueue();
     setTelegramClaimed(false);
     setAccountSession(null);
@@ -2232,6 +2261,8 @@ export default function App() {
               showToastMessage('تمام پیشرفت پرونده‌ها به حالت اولیه بازنشانی شد.');
             }}
             onEditProfile={() => setProfileEditOpen(true)}
+            playerNo={accountSession ? playerNo : null}
+            onOpenSocial={() => setSocialOpen(true)}
             onClose={() => setProfileModalOpen(false)}
           />
         )}
@@ -2249,6 +2280,20 @@ export default function App() {
             state={state}
             initialMode={accountModalMode}
             onClose={() => setAccountModalMode(null)}
+          />
+        )}
+
+        {socialOpen && (
+          <SocialModal
+            state={state}
+            allCases={allCases}
+            signedIn={Boolean(accountSession)}
+            onSignIn={() => {
+              setSocialOpen(false);
+              setAccountModalMode('register');
+            }}
+            onCoopSolved={handleCoopSolved}
+            onClose={() => setSocialOpen(false)}
           />
         )}
 
