@@ -11,7 +11,8 @@ No client build, no response-shape change; all APKs (1.2.0 … 1.3.2) behave the
 
 ## What changed
 - Worker: model health. A model that just failed with 5xx / 429 / 404 / timeout moves to the back of the chain
-  for 45 s (404: 10 min); a success clears it. Hedge after 2.0 s instead of 2.8 s. Admin X-Probe calls are untouched.
+  for 45 s (404: 10 min); a success clears it. Progressive hedge: while models stay silent, the next one starts
+  every 2.0 s (was: only one hedge at 2.8 s), at most 3 at once; first usable answer wins, the rest are aborted. Admin X-Probe calls are untouched.
 - Worker: AI replay lookup (D1) and case lookup run in parallel (replay still wins first).
 - Worker: /api/rewards/config serves a cached copy up to 5 min old immediately and refreshes it in the background;
   a database error now returns the cached copy (or the same default as before) instead of a 500.

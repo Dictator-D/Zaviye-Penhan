@@ -268,6 +268,7 @@ interface ProbeOverride {
 
 /** If the first model has not answered after this long, the next model is started in parallel. */
 const HEDGE_AFTER_MS = 2000;
+const MAX_PARALLEL_MODELS = 3;
 
 /**
  * Model health (per isolate, 2026-12-10 perf pass): a model that just failed with an overload / outage
@@ -363,7 +364,7 @@ async function callOneModel<T>(
  * Calls the model chain until one returns a usable answer (validated by `accept`).
  *  - unparseable / off-schema output moves to the next model (never a silent default verdict)
  *  - a failing model hands over to the next one immediately
- *  - hedging: if the first model is still silent after HEDGE_AFTER_MS, the next model starts in
+ *  - hedging (progressive since 2026-12-10, up to 3 at once): if the running model is still silent after HEDGE_AFTER_MS, the next model starts in
  *    parallel and the first usable answer wins (the loser is aborted). This cuts the tail
  *    latency when Google's primary model is overloaded (observed 2026-12-09: 3-6 s, 503s).
  *  - the whole chain respects AI_DEADLINE_MS (the shipped client aborts at 9 s)
@@ -418,9 +419,12 @@ async function callGeminiWithFallback<T>(
           launch();
         }
       );
-      if (index === 0 && chain.length > 1) {
+      // progressive hedge: while the running model(s) stay silent, start the next one every HEDGE_AFTER_MS
+      // (at most MAX_PARALLEL_MODELS at once); the first usable answer wins and the rest are aborted
+      if (next < chain.length) {
+        if (hedgeTimer) clearTimeout(hedgeTimer);
         hedgeTimer = setTimeout(() => {
-          if (!done && active > 0 && next === 1) launch();
+          if (!done && active > 0 && active < MAX_PARALLEL_MODELS) launch();
         }, HEDGE_AFTER_MS);
       }
     };
