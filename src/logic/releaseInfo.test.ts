@@ -55,3 +55,11 @@ test('bad release.json is ignored', () => {
   assert.equal(normaliseRelease({ versionCode: 7, versionName: 'x' }), null);
   assert.equal(applyRelease(live, null), live);
 });
+
+test('android/app/build.gradle versionCode/versionName match release.json (single source)', () => {
+  const gradle = readFileSync(new URL('../../android/app/build.gradle', import.meta.url), 'utf8');
+  const code = Number(/versionCode\s+(\d+)/.exec(gradle)?.[1]);
+  const name = /versionName\s+"([^"]+)"/.exec(gradle)?.[1];
+  assert.equal(code, releaseRaw.versionCode);
+  assert.equal(name, releaseRaw.versionName);
+});
