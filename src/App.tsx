@@ -175,6 +175,9 @@ function safeLocalGet(key: string): string | null {
 import { getProfile, pullProfile, setNameChargeHandler, syncProfile } from './services/profileStore';
 import { OnboardingModal } from './components/OnboardingModal';
 import { clearCachedClubs } from './services/clubsApi';
+import { StoryModal } from './components/StoryModal';
+import { setStoryOwner, useStory } from './services/storyStore';
+import { storySummary } from './logic/story';
 import {
   ONBOARDING_KEY,
   initialOnboardingStep,
@@ -244,6 +247,13 @@ export default function App() {
   // 1.3.3: friends + co-op rooms sheet, and the player's numeric id shown on the profile card
   const [socialOpen, setSocialOpen] = useState(false);
   const [socialTab, setSocialTab] = useState<'friends' | 'room'>('friends');
+  const [storyOpen, setStoryOpen] = useState(false);
+  useEffect(() => {
+    // a guest never sees (or edits) a signed-out account's story copy
+    if (!loadAccountSession()) setStoryOwner(null);
+  }, []);
+  const story = useStory();
+  const storyStats = storySummary(story);
   const [playerNo, setPlayerNo] = useState<number | null>(() => readCachedSocial().meNo);
   const [profileEditOpen, setProfileEditOpen] = useState(false);
   // 1.3.3: first-launch onboarding (Gmail or guest → compact name + avatar box)
@@ -494,6 +504,8 @@ export default function App() {
   useEffect(() => {
     if (!accountSession) return;
     flushPurchaseReceipts().catch(() => {});
+    // 1.3.3 part 3: story progress follows the account (guest copy joins it; another account's never mixes)
+    setStoryOwner(accountSession.userId);
     // 1.3.3: name + avatar follow the account (merge, then push a newer local edit)
     void pullProfile().then(() => {
       if (!onboardingAfterPullRef.current) return;
@@ -1508,6 +1520,7 @@ export default function App() {
 
   const handleLogoutAccount = () => {
     logoutCloudAccount().catch(() => {});
+    setStoryOwner(null);
     clearCachedSocial();
     clearCachedClubs();
     setPlayerNo(null);
@@ -2155,6 +2168,12 @@ export default function App() {
                         setSocialTab('room');
                         setSocialOpen(true);
                       }}
+                      onOpenStory={() => setStoryOpen(true)}
+                      storyLabel={
+                        storyStats.done >= storyStats.total
+                          ? 'داستان کامل شد!'
+                          : `${toPersianDigits(storyStats.done)} از ${toPersianDigits(storyStats.total)} فصل`
+                      }
                       onGoToStages={(season) => {
                         if (season) setSelectedSeason(season);
                         handleSelectTab('stages');
@@ -2366,6 +2385,19 @@ export default function App() {
             state={state}
             initialMode={accountModalMode}
             onClose={() => setAccountModalMode(null)}
+          />
+        )}
+
+        {storyOpen && (
+          <StoryModal
+            state={state}
+            allCases={allCases}
+            onOpenCase={(id) => {
+              setStoryOpen(false);
+              setState((prev) => ({ ...prev, activeCaseId: id }));
+              setOpenCaseId(id);
+            }}
+            onClose={() => setStoryOpen(false)}
           />
         )}
 

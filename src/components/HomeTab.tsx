@@ -97,6 +97,11 @@ interface HomeTabProps {
   onOpenCase: (caseId: number) => void;
   /** 1.3.3 part 3: «اتاق بازی» in the middle of the case-start card → social hub, rooms section */
   onOpenGameRoom?: () => void;
+  /** 1.3.3 part 3: story mode + challenges tiles (same tile style as the quick actions) */
+  onOpenStory?: () => void;
+  storyLabel?: string;
+  onOpenChallenges?: () => void;
+  challengesLabel?: string;
   onGoToStages: (season?: 's1' | 's2') => void;
   onOpenDailyStreakModal: () => void;
   onClaimDailyChest: () => void;
@@ -113,6 +118,10 @@ export const HomeTab: React.FC<HomeTabProps> = ({
   isAccountLinked,
   onOpenCase,
   onOpenGameRoom,
+  onOpenStory,
+  storyLabel,
+  onOpenChallenges,
+  challengesLabel,
   onGoToStages,
   onOpenDailyStreakModal,
   onClaimDailyChest,
@@ -597,6 +606,48 @@ export const HomeTab: React.FC<HomeTabProps> = ({
           )}
         </motion.button>
       </motion.section>
+
+      {/* 1.3.3 part 3: story mode + challenges (same dual-tile language as the quick actions above) */}
+      {(onOpenStory || onOpenChallenges) && (
+        <motion.section
+          initial={{ opacity: 0, y: 16 }}
+          animate={{ opacity: 1, y: 0 }}
+          transition={{ duration: 0.34, delay: 0.14 }}
+          aria-label="داستان و چالش‌ها"
+          className="grid grid-cols-2 gap-3 mb-[26px]"
+        >
+          {onOpenStory && (
+            <motion.button
+              type="button"
+              data-testid="home-story"
+              whileTap={{ scale: 0.97 }}
+              onClick={() => {
+                soundEngine.playPaperRustle();
+                onOpenStory();
+              }}
+              className="game-card zp-tone-season min-h-[86px] rounded-[20px] p-3.5 flex flex-col justify-between gap-2 text-right cursor-pointer hover:border-[#14B8A6]/60 transition-colors"
+            >
+              <div className="text-[13px] font-black text-[#F8FAFC] leading-snug">حالت داستانی</div>
+              <div className="text-[11px] font-bold text-[#14B8A6] tabular-nums leading-snug">{storyLabel}</div>
+            </motion.button>
+          )}
+          {onOpenChallenges && (
+            <motion.button
+              type="button"
+              data-testid="home-challenges"
+              whileTap={{ scale: 0.97 }}
+              onClick={() => {
+                soundEngine.playClick();
+                onOpenChallenges();
+              }}
+              className="game-card zp-tone-wheel min-h-[86px] rounded-[20px] p-3.5 flex flex-col justify-between gap-2 text-right cursor-pointer hover:border-[#F59E0B]/60 transition-colors"
+            >
+              <div className="text-[13px] font-black text-[#F8FAFC] leading-snug">چالش‌ها</div>
+              <div className="text-[11px] font-bold text-[#FBBF24] tabular-nums leading-snug">{challengesLabel}</div>
+            </motion.button>
+          )}
+        </motion.section>
+      )}
     </div>
     </div>
   );

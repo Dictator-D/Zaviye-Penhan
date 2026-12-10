@@ -22,3 +22,14 @@ export const MotionPreferenceProvider: React.FC<{ reduceMotion: boolean; childre
     </MotionPreferenceContext.Provider>
   );
 };
+
+/** 1.3.3 part 3: true when motion should be minimal — the in-game «کاهش حرکت» switch or the OS setting. */
+export function useReducedMotion(): boolean {
+  const mode = useReducedMotionMode();
+  if (mode === 'always') return true;
+  try {
+    return typeof window !== 'undefined' && window.matchMedia?.('(prefers-reduced-motion: reduce)').matches === true;
+  } catch {
+    return false;
+  }
+}
