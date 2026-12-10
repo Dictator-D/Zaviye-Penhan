@@ -30,6 +30,9 @@ export interface PanelDeps {
   /** Calls an existing X-Admin-Token handler in-process (the token never leaves the Worker). */
   forward(method: 'GET' | 'PUT' | 'POST', path: string, body?: unknown): Promise<Response>;
   cors: Record<string, string>;
+  /** Outside-game "ping" for the shipped APKs' background worker (KV, see index.ts handleContentVersion). */
+  notifyPing?(label: string): Promise<{ count: number; at: string }>;
+  notifyPingGet?(): Promise<{ count: number; label: string; at: string } | null>;
 }
 
 export const SESSION_TTL_SEC = 30 * 60;
@@ -116,8 +119,51 @@ export const DB_ACTIONS = new Set([
   // anti-tamper (009)
   'sec_feed', 'sec_flags', 'sec_flag_review', 'sec_config_get', 'sec_config_set', 'sec_device',
   'user_security', 'user_lock', 'user_kick', 'user_hardblock', 'user_unlock',
+  // admin alerts + broadcast (010)
+  'alerts_list', 'alerts_read', 'alerts_config_get', 'alerts_config_set', 'broadcast',
 ]);
-export const WORKER_ACTIONS = new Set(['app_config_get', 'app_config_put', 'gc_create', 'telegram_set', 'manifest_get']);
+export const WORKER_ACTIONS = new Set(['app_config_get', 'app_config_put', 'gc_create', 'telegram_set', 'manifest_get', 'alerts_token', 'notify_ping', 'notify_ping_get']);
+
+/* ---------------- background alert poll token (admin phone WorkManager) ---------------- */
+
+export const ALERT_TOKEN_TTL_SEC = 90 * 24 * 3600;
+const ALERT_HEADER = 'X-ZP-Alert-Token';
+export type AlertClaims = { v: 1; scope: 'alerts'; sub: string; ep: number; iat: number; exp: number };
+
+async function alertKey(secret: string): Promise<CryptoKey> {
+  const base = await crypto.subtle.importKey('raw', enc.encode(secret), { name: 'HMAC', hash: 'SHA-256' }, false, ['sign']);
+  const derived = await crypto.subtle.sign('HMAC', base, enc.encode('zp-admin-alerts-v1'));
+  return crypto.subtle.importKey('raw', derived, { name: 'HMAC', hash: 'SHA-256' }, false, ['sign']);
+}
+
+/** Read-only token: lets the phone poll new alert titles; revoked by admin logout / PIN change (epoch). */
+export async function signAlertToken(secret: string, sub: string, epoch: number, nowSec: number): Promise<string> {
+  const claims: AlertClaims = { v: 1, scope: 'alerts', sub, ep: epoch, iat: nowSec, exp: nowSec + ALERT_TOKEN_TTL_SEC };
+  const payload = b64url(enc.encode(JSON.stringify(claims)));
+  const sig = new Uint8Array(await crypto.subtle.sign('HMAC', await alertKey(secret), enc.encode(`zpalr.${payload}`)));
+  return `zpalr.${payload}.${b64url(sig)}`;
+}
+
+export async function verifyAlertToken(secret: string, token: string | null | undefined, nowSec: number): Promise<AlertClaims | null> {
+  if (!token || token.length > 600) return null;
+  const parts = token.split('.');
+  if (parts.length !== 3 || parts[0] !== 'zpalr') return null;
+  try {
+    const expected = new Uint8Array(await crypto.subtle.sign('HMAC', await alertKey(secret), enc.encode(`zpalr.${parts[1]}`)));
+    if (!safeEqual(expected, fromB64url(parts[2]))) return null;
+    const c = JSON.parse(new TextDecoder().decode(fromB64url(parts[1]))) as AlertClaims;
+    if (c.v !== 1 || c.scope !== 'alerts' || !UUID_RE.test(c.sub) || !Number.isInteger(c.ep) || !Number.isInteger(c.exp)) return null;
+    if (c.exp <= nowSec || c.iat > nowSec + 60) return null;
+    return c;
+  } catch {
+    return null;
+  }
+}
+
+/** Text the shipped game APK shows outside the game for a ping (fixed template in ZaviehNotificationWorker). */
+export function pingPreview(label: string): string {
+  return `${label} منتظر کارآگاه است. بیا حلش کن.`;
+}
 
 export function sessionSecret(env: PanelEnv): string {
   return (env.ADMIN_SESSION_SECRET || '').trim() || env.TOKEN_SECRET;
@@ -181,6 +227,19 @@ export async function handlePanel(req: Request, env: PanelEnv, deps: PanelDeps):
   const { pathname } = new URL(req.url);
   if (req.method !== 'POST') return out({ ok: false, error: 'method_not_allowed' }, 405);
   const ip = req.headers.get('cf-connecting-ip') ?? 'unknown';
+
+  // 0) background alert poll from the admin phone: read-only token instead of JWT + PIN session
+  if (pathname === '/api/panel/alerts/poll') {
+    if (await limited(env.ADMIN_LIMITER, `adm:poll:${ip}`)) return out({ ok: false, error: 'rate_limited' }, 429);
+    const claims = await verifyAlertToken(sessionSecret(env), req.headers.get(ALERT_HEADER), Math.floor(Date.now() / 1000));
+    if (!claims) return out({ ok: false, error: 'not_authenticated' }, 401);
+    const b = await readBody(req);
+    const since = typeof b.sinceId === 'number' && Number.isInteger(b.sinceId) && b.sinceId >= 0 ? b.sinceId : 0;
+    const r = await gateway(env, deps, claims.sub, claims.ep, 'alerts_poll', { sinceId: since }, ip);
+    if (!r) return out({ ok: false, error: 'unavailable' }, 503);
+    if (r.error === 'forbidden' || r.error === 'session_expired') return out({ ok: false, error: 'revoked' }, 401);
+    return out(r);
+  }
 
   // 1) Supabase JWT
   const jwt = bearer(req);
@@ -301,6 +360,20 @@ export async function handlePanel(req: Request, env: PanelEnv, deps: PanelDeps):
     const display = String(j.display ?? j.code ?? code ?? '');
     if (typeof j.id === 'number' && display) await call('gc_remember', { id: j.id, code: display }, epoch);
     return out({ ok: true, id: j.id, code: display });
+  }
+  if (action === 'alerts_token') {
+    const now = Math.floor(Date.now() / 1000);
+    return out({ ok: true, token: await signAlertToken(sessionSecret(env), userId, epoch, now), expiresAt: (now + ALERT_TOKEN_TTL_SEC) * 1000 });
+  }
+  if (action === 'notify_ping_get') {
+    return out({ ok: true, ping: deps.notifyPingGet ? await deps.notifyPingGet() : null });
+  }
+  if (action === 'notify_ping') {
+    const label = typeof args.label === 'string' ? args.label.replace(/\s+/g, ' ').trim() : '';
+    if (label.length < 2 || label.length > 60) return out({ ok: false, error: 'bad_label' });
+    if (!deps.notifyPing) return out({ ok: false, error: 'unavailable' });
+    const r = await deps.notifyPing(label);
+    return out({ ok: true, ...r, preview: pingPreview(label) });
   }
   if (action === 'telegram_set') {
     if (args.enabled === true) {

@@ -47,6 +47,7 @@ import {
   secRow,
   verifyWithMyketApi,
 } from './security';
+import { type OutboundItem, alertText, smsProvider, smsRequest, smsText } from './alerts';
 
 interface RateLimiter {
   limit(opts: { key: string }): Promise<{ success: boolean }>;
@@ -77,6 +78,10 @@ export interface Env {
   MYKET_ACCESS_TOKEN?: string;
   /** off | shadow (log mismatches only) | enforce (a purchase Myket does not confirm is not credited). Default off. */
   MYKET_API_MODE?: string;
+  /** Outbound admin SMS (off unless set AND enabled in the admin app): kavenegar | ippanel | smsir */
+  SMS_PROVIDER?: string;
+  SMS_API_KEY?: string;
+  SMS_SENDER?: string;
 }
 
 /**
@@ -727,6 +732,31 @@ async function handleContentGet(req: Request, env: Env): Promise<Response> {
   });
 }
 
+/**
+ * Outside-game ping for the SHIPPED APKs: their background worker (ZaviehNotificationWorker, every ~12 h, only for
+ * players who finished every case) notifies when this endpoint's `version` grows, with the text
+ * «{announcementLabel} منتظر کارآگاه است. بیا حلش کن.». Each admin ping adds 1 to the reported version (monotonic,
+ * never touches the real manifest) and lends its label for 7 days. count = 0 → unchanged behaviour.
+ */
+const PING_KEY = 'notify:ping';
+const PING_LABEL_DAYS = 7;
+type Ping = { count: number; label: string; at: string };
+async function loadPing(env: Env): Promise<Ping | null> {
+  try {
+    const raw = await env.CONTENT.get(PING_KEY, { cacheTtl: KV_CACHE_TTL });
+    const p = raw ? (JSON.parse(raw) as Ping) : null;
+    return p && Number.isInteger(p.count) && p.count > 0 ? p : null;
+  } catch {
+    return null;
+  }
+}
+async function savePing(env: Env, label: string): Promise<{ count: number; at: string }> {
+  const cur = await loadPing(env);
+  const next: Ping = { count: (cur?.count ?? 0) + 1, label: label.slice(0, 60), at: new Date().toISOString() };
+  await env.CONTENT.put(PING_KEY, JSON.stringify(next));
+  return { count: next.count, at: next.at };
+}
+
 async function handleContentVersion(req: Request, env: Env): Promise<Response> {
   const m = await loadManifest(env);
   let announcementLabel: string | null = null;
@@ -738,9 +768,13 @@ async function handleContentVersion(req: Request, env: Env): Promise<Response> {
   } catch {
     // ignore
   }
-  const etag = `"ver-${m.etag.slice(1, -1)}"`;
+  const ping = await loadPing(env);
+  const pingFresh = ping && Date.now() - Date.parse(ping.at) < PING_LABEL_DAYS * 86_400_000;
+  const version = m.version + (ping?.count ?? 0);
+  if (pingFresh) announcementLabel = ping!.label;
+  const etag = `"ver-${m.etag.slice(1, -1)}${ping ? `-p${ping.count}` : ''}"`;
   if (etagMatches(req.headers.get('If-None-Match'), etag)) return notModified(etag, 'public, max-age=300');
-  return json({ version: m.version, announcementLabel, etag: m.etag, stageCount }, 200, {
+  return json({ version, announcementLabel, etag: m.etag, stageCount }, 200, {
     'Cache-Control': 'public, max-age=300',
     ETag: etag,
   });
@@ -1654,6 +1688,8 @@ function panelDeps(req: Request, env: Env, ctx: ExecutionContext) {
     supabaseUrl: SUPABASE_URL,
     verifiedUserId: (jwt: string) => verifiedUserId(env, jwt),
     cors: CORS_HEADERS,
+    notifyPing: (label: string) => savePing(env, label),
+    notifyPingGet: () => loadPing(env),
     // in-process call of an existing X-Admin-Token route; the token never leaves the Worker
     forward: (method: 'GET' | 'PUT' | 'POST', path: string, body?: unknown) =>
       router.fetch(
@@ -1714,7 +1750,39 @@ async function logServerError(req: Request, res: Response, env: Env, pathname: s
   }).catch(() => undefined);
 }
 
+/** Cron (every 5 min): send claimed admin alerts to Telegram / SMS — only when enabled in the admin app. */
+async function sendOutboundAlerts(env: Env): Promise<void> {
+  if (!env.SUPABASE_SECRET_KEY || !env.ADMIN_TOKEN) return;
+  const r = await rpcJson(await supabaseServiceRpc(env, 'zp_srv_alerts_outbound', { p_token: env.ADMIN_TOKEN }));
+  const items = (r?.items as OutboundItem[] | undefined) ?? [];
+  if (!r || r.enabled !== true || items.length === 0) return;
+  let status = 'skipped:no_channel';
+  if (r.channel === 'telegram' && env.TELEGRAM_BOT_TOKEN && typeof r.telegramChatId === 'string' && r.telegramChatId) {
+    let ok = 0;
+    for (const it of items) {
+      const t = await telegramApi(env, 'sendMessage', { chat_id: r.telegramChatId, text: alertText(it), disable_web_page_preview: true });
+      if (t?.ok) ok++;
+    }
+    status = ok === items.length ? 'sent:telegram' : `partial:telegram:${ok}`;
+  } else if (r.channel === 'sms') {
+    const prov = smsProvider(env.SMS_PROVIDER);
+    const req = prov ? smsRequest(prov, env.SMS_API_KEY ?? '', env.SMS_SENDER ?? '', String(r.smsTo ?? ''), smsText(items)) : null;
+    if (req) {
+      try {
+        const res = await fetch(req.url, req.init);
+        status = res.ok ? `sent:sms:${prov}` : `failed:sms:${res.status}`;
+      } catch {
+        status = 'failed:sms:network';
+      }
+    } else status = 'skipped:sms_unconfigured';
+  }
+  await supabaseServiceRpc(env, 'zp_srv_alerts_mark', { p_token: env.ADMIN_TOKEN, p_ids: items.map((i) => i.id), p_status: status });
+}
+
 export default {
+  async scheduled(_event: unknown, env: Env, ctx: ExecutionContext): Promise<void> {
+    ctx.waitUntil(sendOutboundAlerts(env).catch(() => undefined));
+  },
   async fetch(req: Request, env: Env, ctx: ExecutionContext): Promise<Response> {
     const res = await router.fetch(req, env, ctx);
     try {
