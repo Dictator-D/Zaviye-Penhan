@@ -20,7 +20,11 @@ import {
   serverQuestionCap,
   validClientMsgId,
 } from './text';
-import { type AppVersionConfig, DEFAULT_APP_CONFIG, normaliseAppConfig } from '../../src/logic/forceUpdate';
+import { type AppVersionConfig, DEFAULT_APP_CONFIG, applyRelease, normaliseAppConfig, normaliseRelease } from '../../src/logic/forceUpdate';
+import releaseJson from '../../release.json';
+
+/** 1.3.3: newest version's info from release.json (bundled at deploy), announced only after store publish. */
+const RELEASE = normaliseRelease(releaseJson);
 import {
   BOT_TEXT,
   MYKET_PACKAGE_NAME,
@@ -107,7 +111,7 @@ const MODEL_THINKING: Record<string, Record<string, unknown> | undefined> = {
   'gemini-3-flash-preview': { thinkingLevel: 'minimal' },
 };
 const SUPABASE_URL = 'https://upfacxrhhpjevcreuwft.supabase.co';
-const API_REVISION = '2026-12-10-v133';
+const API_REVISION = '2026-12-10-v133-r2';
 
 const PBKDF2_ITERATIONS = 100_000; // Workers WebCrypto maximum
 const TOKEN_TTL_SEC = 60 * 60 * 24 * 180; // 180 days
@@ -950,7 +954,7 @@ async function loadAppConfig(env: Env): Promise<{ body: string; etag: string; co
   } catch {
     parsed = null;
   }
-  const config = normaliseAppConfig(parsed ?? DEFAULT_APP_CONFIG);
+  const config = applyRelease(normaliseAppConfig(parsed ?? DEFAULT_APP_CONFIG), RELEASE);
   const body = JSON.stringify(config);
   const etag = `"app-${config.minVersionCode}-${config.latestVersionCode}-${(await sha256Hex(body)).slice(0, 16)}"`;
   appConfigMemo = { raw, body, etag, config };
@@ -976,13 +980,20 @@ async function handleAppConfigPut(req: Request, env: Env): Promise<Response> {
   if (!isAdmin(req, env)) return json({ error: 'unauthorized' }, 401);
   const body = await readJson<Record<string, unknown>>(req, 32 * 1024);
   if (!body || typeof body !== 'object' || Array.isArray(body)) return json({ error: 'JSON object expected' }, 400);
-  for (const k of ['minVersionCode', 'latestVersionCode']) {
+  for (const k of ['minVersionCode', 'latestVersionCode', 'publishedVersionCode']) {
     if (k in body && !(typeof body[k] === 'number' && Number.isInteger(body[k]) && (body[k] as number) >= 0)) {
       return json({ error: `${k} must be a non-negative integer` }, 400);
     }
   }
   if ('changelog' in body && !Array.isArray(body.changelog)) return json({ error: 'changelog must be an array of strings' }, 400);
-  const current = (await loadAppConfig(env)).config;
+  // the stored admin config (without release.json merged in), so a PUT never freezes release values
+  let stored: unknown = null;
+  try {
+    stored = JSON.parse((await env.CONTENT.get(APP_CONFIG_KEY)) ?? 'null');
+  } catch {
+    stored = null;
+  }
+  const current = normaliseAppConfig(stored ?? DEFAULT_APP_CONFIG);
   const next = normaliseAppConfig(body, current);
   if (
     typeof body.latestVersionCode === 'number' &&
@@ -994,7 +1005,7 @@ async function handleAppConfigPut(req: Request, env: Env): Promise<Response> {
   next.updatedAt = new Date().toISOString();
   await env.CONTENT.put(APP_CONFIG_KEY, JSON.stringify(next));
   appConfigMemo = null;
-  return json({ ok: true, config: next });
+  return json({ ok: true, config: next, effective: applyRelease(next, RELEASE), release: RELEASE });
 }
 
 /* ----------------------------------------------------------------------------
