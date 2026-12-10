@@ -113,6 +113,9 @@ export const DB_ACTIONS = new Set([
   'user_search', 'user_detail', 'user_grant', 'user_adjust', 'user_save_patch', 'user_block', 'user_reset_limits',
   'notif_send', 'notif_list', 'notif_delete', 'telegram_get', 'audit_list', 'pin_change',
   'user_case_reset', 'user_sync', 'tg_rewards', 'errors', 'abuse', 'iap', 'anticheat_get', 'anticheat_set',
+  // anti-tamper (009)
+  'sec_feed', 'sec_flags', 'sec_flag_review', 'sec_config_get', 'sec_config_set', 'sec_device',
+  'user_security', 'user_lock', 'user_kick', 'user_hardblock', 'user_unlock',
 ]);
 export const WORKER_ACTIONS = new Set(['app_config_get', 'app_config_put', 'gc_create', 'telegram_set', 'manifest_get']);
 
