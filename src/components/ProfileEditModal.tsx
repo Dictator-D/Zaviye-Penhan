@@ -9,13 +9,31 @@ import { CloseIcon } from './icons/DetectiveIcons';
 import { PlayerAvatar } from './avatars/PlayerAvatar';
 import { soundEngine } from '../audio/soundEngine';
 import { useAndroidBack } from './useAndroidBack';
-import { PRESET_AVATAR_COUNT, PROFILE_NAME_MAX, nameProblem, NAME_PROBLEM_FA, presetAvatarId, type AvatarChoice } from '../logic/profile';
-import { clearProfileError, pickPhoto, saveProfile, useLocalProfile } from '../services/profileStore';
+import {
+  NAME_CHANGE_COST,
+  PRESET_AVATAR_COUNT,
+  PROFILE_NAME_MAX,
+  nameChangeCost,
+  nameProblem,
+  NAME_PROBLEM_FA,
+  presetAvatarId,
+  type AvatarChoice,
+} from '../logic/profile';
+import { toPersianDigits } from '../logic/gameRules';
+import { clearProfileError, pickPhoto, renameNonceFor, saveProfile, useLocalProfile } from '../services/profileStore';
 
 interface ProfileEditModalProps {
   signedIn: boolean;
   onClose: () => void;
   onSaved?: (message: string) => void;
+  /** 1.3.3: local coin balance (a rename costs NAME_CHANGE_COST; the first name is free) */
+  coins?: number;
+  /** signed in: upload the latest local progress so the server sees the current balance before charging */
+  onPrepareRename?: () => Promise<void>;
+  /** guest rename: take the cost from the local balance */
+  onLocalCharge?: (cost: number) => void;
+  /** first-launch onboarding: same compact box, different heading */
+  variant?: 'edit' | 'onboarding';
 }
 
 const PRESET_IDS = Array.from({ length: PRESET_AVATAR_COUNT }, (_, i) => presetAvatarId(i + 1));
@@ -27,7 +45,15 @@ function sameAvatar(a: AvatarChoice, b: AvatarChoice): boolean {
   return true;
 }
 
-export const ProfileEditModal: React.FC<ProfileEditModalProps> = ({ signedIn, onClose, onSaved }) => {
+export const ProfileEditModal: React.FC<ProfileEditModalProps> = ({
+  signedIn,
+  onClose,
+  onSaved,
+  coins = 0,
+  onPrepareRename,
+  onLocalCharge,
+  variant = 'edit',
+}) => {
   const profile = useLocalProfile();
   const [name, setName] = useState(profile.name);
   const [avatar, setAvatar] = useState<AvatarChoice>(profile.avatar);
@@ -49,7 +75,14 @@ export const ProfileEditModal: React.FC<ProfileEditModalProps> = ({ signedIn, on
   const nameChanged = trimmed !== profile.name;
   const avatarChanged = !sameAvatar(avatar, profile.avatar);
   const liveProblem = trimmed && nameChanged ? nameProblem(trimmed) : null;
-  const canSave = !busy && (nameChanged || avatarChanged) && (!nameChanged || !liveProblem);
+  const cost = nameChanged && !liveProblem ? nameChangeCost(profile.name, trimmed) : 0;
+  const cannotPay = cost > 0 && coins < cost;
+  const canSave = !busy && (nameChanged || avatarChanged) && (!nameChanged || !liveProblem) && !cannotPay;
+  // a paid rename asks once more on the same button («پرداخت … و تغییر نام») before charging
+  const [confirmPay, setConfirmPay] = useState(false);
+  useEffect(() => {
+    setConfirmPay(false);
+  }, [trimmed]);
 
   const handlePhoto = async (source: 'camera' | 'gallery') => {
     if (busyRef.current) return;
@@ -70,21 +103,37 @@ export const ProfileEditModal: React.FC<ProfileEditModalProps> = ({ signedIn, on
 
   const handleSave = async () => {
     if (busyRef.current || !canSave) return;
+    if (cost > 0 && !confirmPay) {
+      soundEngine.playClick();
+      setConfirmPay(true);
+      return;
+    }
     busyRef.current = true;
     soundEngine.playClick();
     setError(null);
     setBusy('save');
     try {
-      const res = await saveProfile({ ...(nameChanged ? { name: trimmed } : {}), ...(avatarChanged ? { avatar } : {}) });
+      const patch = { ...(nameChanged ? { name: trimmed } : {}), ...(avatarChanged ? { avatar } : {}) };
+      let payNonce: string | null = null;
+      if (cost > 0 && signedIn) {
+        // the server charges the cloud save: upload the latest local balance first (never blocks > ~10 s)
+        await Promise.race([onPrepareRename?.() ?? Promise.resolve(), new Promise((r) => setTimeout(r, 10000))]).catch(() => {});
+        if (!mounted.current) return;
+        payNonce = renameNonceFor(trimmed);
+      }
+      const res = await saveProfile(patch, { payNonce });
       if (!mounted.current) return;
       if (!res.ok) {
         soundEngine.playWrongBuzz();
+        setConfirmPay(false);
         setError(res.message);
         return;
       }
+      if (cost > 0 && !signedIn) onLocalCharge?.(cost);
+      const paidNote = cost > 0 && (!signedIn || (res.charged ?? 0) > 0) ? ` (${toPersianDigits(cost)} سکه کم شد)` : '';
       onSaved?.(
         res.synced || !signedIn
-          ? 'پروفایلت ذخیره شد.'
+          ? `پروفایلت ذخیره شد.${paidNote}`
           : 'پروفایلت ذخیره شد؛ به‌محض وصل شدن اینترنت با حسابت همگام می‌شه.'
       );
       onClose();
@@ -113,9 +162,13 @@ export const ProfileEditModal: React.FC<ProfileEditModalProps> = ({ signedIn, on
               <PlayerAvatar avatar={avatar} size={48} />
             </div>
             <div className="min-w-0 flex-1">
-              <h2 className="text-base font-black text-[#F8FAFC] leading-snug">پروفایل من</h2>
+              <h2 className="text-base font-black text-[#F8FAFC] leading-snug">
+                {variant === 'onboarding' ? 'نام و چهره کارآگاه' : 'پروفایل من'}
+              </h2>
               <p className="text-[11px] font-bold text-[#94A3B8] leading-[1.6] mt-0.5 break-words">
-                نام کاربری و چهره‌ای که بقیه کارآگاه‌ها می‌بینن
+                {variant === 'onboarding'
+                  ? 'یه نام و چهره انتخاب کن؛ اولین نام رایگانه.'
+                  : 'نام کاربری و چهره‌ای که بقیه کارآگاه‌ها می‌بینن'}
               </p>
             </div>
           </div>
@@ -158,6 +211,16 @@ export const ProfileEditModal: React.FC<ProfileEditModalProps> = ({ signedIn, on
             <p className={`text-[10.5px] font-bold leading-[1.6] ${liveProblem ? 'text-[#FDA4AF]' : 'text-[#94A3B8]'}`}>
               {liveProblem ? NAME_PROBLEM_FA[liveProblem] : '۳ تا ۲۰ حرف؛ فارسی یا انگلیسی، عدد و _'}
             </p>
+            {profile.name && (
+              <p
+                data-testid="profile-name-cost"
+                className={`text-[10.5px] font-extrabold leading-[1.6] ${cannotPay ? 'text-[#FDA4AF]' : 'text-[#FBBF24]'}`}
+              >
+                {cannotPay
+                  ? `برای تغییر نام ${toPersianDigits(NAME_CHANGE_COST)} سکه لازم داری (الان ${toPersianDigits(coins)} سکه داری).`
+                  : `تغییر نام ${toPersianDigits(NAME_CHANGE_COST)} سکه هزینه داره؛ تغییر چهره رایگانه.`}
+              </p>
+            )}
           </div>
 
           <div className="space-y-2">
@@ -227,7 +290,11 @@ export const ProfileEditModal: React.FC<ProfileEditModalProps> = ({ signedIn, on
           onClick={() => void handleSave()}
           className="btn-3d btn-3d-amber sheen-sweep shrink-0 w-full h-[50px] rounded-[18px] text-sm font-black flex items-center justify-center gap-2 cursor-pointer disabled:opacity-60"
         >
-          {busy === 'save' ? 'در حال ذخیره…' : 'ذخیره پروفایل'}
+          {busy === 'save'
+            ? 'در حال ذخیره…'
+            : confirmPay
+              ? `پرداخت ${toPersianDigits(cost)} سکه و تغییر نام`
+              : 'ذخیره پروفایل'}
         </button>
       </motion.div>
     </div>

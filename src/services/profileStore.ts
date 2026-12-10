@@ -23,6 +23,7 @@ import {
   mergeProfiles,
   nameProblem,
   NAME_PROBLEM_FA,
+  parseNameCharge,
   parseServerProfile,
   serverAvatarFor,
   type AvatarChoice,
@@ -152,13 +153,18 @@ async function uploadPhotoIfLocal(uid: string, avatar: AvatarChoice): Promise<'o
   return (res as { error: unknown }).error ? 'network' : 'ok';
 }
 
-async function pushToServer(name: string, avatar: AvatarChoice): Promise<RpcAnswer> {
+async function pushToServer(name: string, avatar: AvatarChoice, payNonce: string | null = null): Promise<RpcAnswer> {
   const sb = getSupabase();
   const s = await session();
   if (!sb || !s || !online()) return { kind: 'network' };
   if ((await uploadPhotoIfLocal(s.uid, avatar)) === 'network') return { kind: 'network' };
   const res = await withTimeout(
-    sb.rpc('zp_set_profile', { p_name: name || null, p_avatar: serverAvatarFor(avatar), p_client_ts: Date.now() }) as unknown as Promise<{
+    sb.rpc('zp_set_profile', {
+      p_name: name || null,
+      p_avatar: serverAvatarFor(avatar),
+      p_client_ts: Date.now(),
+      ...(payNonce ? { p_pay_nonce: payNonce } : {}),
+    }) as unknown as Promise<{
       data: unknown;
       error: unknown;
     }>,
@@ -172,14 +178,71 @@ async function pushToServer(name: string, avatar: AvatarChoice): Promise<RpcAnsw
   return { kind: 'network' }; // not_authenticated / no_profile / lock answers: keep it local, retry later
 }
 
-export type SaveProfileResult = { ok: true; synced: boolean } | { ok: false; message: string };
+export type SaveProfileResult = { ok: true; synced: boolean; charged?: number } | { ok: false; message: string };
+
+/* ------------------------------------------------------------------ 1.3.3 paid rename (migration 019) */
+const PENDING_RENAME_KEY = 'zavieh_penhan_rename_pending_v1';
+const PAID_NONCES_KEY = 'zavieh_penhan_rename_paid_v1';
+type PendingRename = { nonce: string; name: string; at: number };
+let chargeHandler: ((charged: number, nonce: string) => void) | null = null;
+
+/** App registers how a server-confirmed rename charge is taken from the local balance (called once per nonce). */
+export function setNameChargeHandler(fn: ((charged: number, nonce: string) => void) | null): void {
+  chargeHandler = fn;
+}
+
+function readJson<T>(key: string): T | null {
+  try {
+    const raw = window.localStorage.getItem(key);
+    return raw ? (JSON.parse(raw) as T) : null;
+  } catch {
+    return null;
+  }
+}
+function writeJson(key: string, v: unknown): void {
+  try {
+    if (v === null) window.localStorage.removeItem(key);
+    else window.localStorage.setItem(key, JSON.stringify(v));
+  } catch {
+    // storage full: the server still never charges twice for the same nonce
+  }
+}
+
+/** The nonce for a paid rename to `name`: the pending one when the same rename is retried, else a fresh one. */
+export function renameNonceFor(name: string): string {
+  const p = readJson<PendingRename>(PENDING_RENAME_KEY);
+  if (p && p.name === name && typeof p.nonce === 'string' && Date.now() - p.at < 7 * 86400000) return p.nonce;
+  const bytes = new Uint8Array(12);
+  (globalThis.crypto ?? ({} as Crypto)).getRandomValues?.(bytes);
+  const nonce = 'rn' + Array.from(bytes, (b) => b.toString(16).padStart(2, '0')).join('') + Date.now().toString(36);
+  writeJson(PENDING_RENAME_KEY, { nonce, name, at: Date.now() } satisfies PendingRename);
+  return nonce;
+}
+
+/** Applies a confirmed charge to the local balance exactly once per nonce (app kill / retry safe). */
+function applyChargeOnce(charged: number, nonce: string | null): void {
+  if (!nonce || charged <= 0) return;
+  const paid = readJson<string[]>(PAID_NONCES_KEY) ?? [];
+  if (paid.includes(nonce)) return;
+  writeJson(PAID_NONCES_KEY, [...paid, nonce].slice(-30));
+  try {
+    chargeHandler?.(charged, nonce);
+  } catch {
+    // the handler must never break the save
+  }
+}
 
 let saving = false;
 /**
  * Editor "save": validates, then (signed in + online) asks the server first. A refused name is NOT saved.
  * Never throws; never leaves the caller waiting longer than ~25 s (photo upload included).
+ * `payNonce` = a paid rename of a signed-in player: it needs the server (never saved locally only), and the
+ * charge the server confirms is taken from the local balance once.
  */
-export async function saveProfile(patch: { name?: string; avatar?: AvatarChoice }): Promise<SaveProfileResult> {
+export async function saveProfile(
+  patch: { name?: string; avatar?: AvatarChoice },
+  opts: { payNonce?: string | null } = {}
+): Promise<SaveProfileResult> {
   if (saving) return { ok: false, message: 'در حال ذخیره…' };
   const name = (patch.name ?? current.name).normalize('NFC').trim();
   const avatar = patch.avatar ?? current.avatar;
@@ -187,18 +250,61 @@ export async function saveProfile(patch: { name?: string; avatar?: AvatarChoice 
     const prob = nameProblem(name);
     if (prob) return { ok: false, message: NAME_PROBLEM_FA[prob] };
   }
+  const payNonce = opts.payNonce ?? null;
   saving = true;
   try {
-    const answer = await pushToServer(name, avatar);
-    if (answer.kind === 'refused') return { ok: false, message: PROFILE_SERVER_ERRORS_FA[answer.error] };
+    const answer = await pushToServer(name, avatar, payNonce);
+    if (answer.kind === 'refused') {
+      if (payNonce) writeJson(PENDING_RENAME_KEY, null); // refused = nothing was charged
+      return { ok: false, message: PROFILE_SERVER_ERRORS_FA[answer.error] };
+    }
     if (answer.kind === 'ok') {
       const server = parseServerProfile(answer.data, photoUrlFor);
-      commit({ name, avatar, updatedAt: server?.updatedAt || Date.now(), dirty: false, lastError: null });
-      return { ok: true, synced: true };
+      const charge = parseNameCharge(answer.data);
+      commit({ name: server?.name ?? name, avatar, updatedAt: server?.updatedAt || Date.now(), dirty: false, lastError: null });
+      if (payNonce) {
+        applyChargeOnce(charge.charged, charge.nonce ?? payNonce);
+        writeJson(PENDING_RENAME_KEY, null);
+      }
+      return { ok: true, synced: true, charged: charge.charged };
+    }
+    if (payNonce) {
+      // the pending nonce is kept: a retry (or the next launch) asks the server again and is charged at most once
+      return { ok: false, message: 'برای تغییر نام به اینترنت نیاز داری؛ وصل شو و دوباره «ذخیره» رو بزن.' };
     }
     commit({ name, avatar, updatedAt: Date.now(), dirty: true, lastError: null });
     scheduleProfileSync(8000);
     return { ok: true, synced: false };
+  } finally {
+    saving = false;
+  }
+}
+
+/**
+ * Launch / sign-in: a paid rename whose answer never arrived (network drop, app killed) is asked again with the
+ * same nonce: the server answers the original charge (duplicate) or does it now — charged once either way.
+ */
+export async function resumePendingRename(): Promise<void> {
+  const p = readJson<PendingRename>(PENDING_RENAME_KEY);
+  if (!p || saving) return;
+  if (Date.now() - p.at > 7 * 86400000) {
+    writeJson(PENDING_RENAME_KEY, null);
+    return;
+  }
+  saving = true;
+  try {
+    const answer = await pushToServer(p.name, current.avatar, p.nonce);
+    if (answer.kind === 'ok') {
+      const server = parseServerProfile(answer.data, photoUrlFor);
+      const charge = parseNameCharge(answer.data);
+      if (charge.charged > 0) {
+        commit({ ...current, name: server?.name ?? p.name, dirty: false, updatedAt: server?.updatedAt || Date.now(), lastError: null });
+      }
+      applyChargeOnce(charge.charged, charge.nonce ?? p.nonce);
+      writeJson(PENDING_RENAME_KEY, null);
+    } else if (answer.kind === 'refused') {
+      writeJson(PENDING_RENAME_KEY, null);
+    }
   } finally {
     saving = false;
   }
@@ -253,6 +359,7 @@ async function fetchServerProfile() {
 /** After sign-in / on start (signed in): merge the server profile into the local one. */
 export async function pullProfile(): Promise<void> {
   try {
+    await resumePendingRename();
     const server = await fetchServerProfile();
     if (!server) {
       if (current.dirty) scheduleProfileSync();

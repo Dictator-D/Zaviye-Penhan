@@ -172,7 +172,15 @@ function safeLocalGet(key: string): string | null {
     return null;
   }
 }
-import { pullProfile, syncProfile } from './services/profileStore';
+import { getProfile, pullProfile, setNameChargeHandler, syncProfile } from './services/profileStore';
+import { OnboardingModal } from './components/OnboardingModal';
+import {
+  ONBOARDING_KEY,
+  initialOnboardingStep,
+  parseOnboardingStored,
+  stepAfterSignIn,
+  type OnboardingStep,
+} from './logic/onboarding';
 import { getDeviceId } from './services/cloudAccount';
 import { reportIntegrity } from './services/integrity';
 
@@ -236,6 +244,29 @@ export default function App() {
   const [socialOpen, setSocialOpen] = useState(false);
   const [playerNo, setPlayerNo] = useState<number | null>(() => readCachedSocial().meNo);
   const [profileEditOpen, setProfileEditOpen] = useState(false);
+  // 1.3.3: first-launch onboarding (Gmail or guest → compact name + avatar box)
+  // signed in at launch: decided only after the account's profile was pulled (it may already have a name)
+  const onboardingAfterPullRef = useRef(false);
+  const [onboardingStep, setOnboardingStepState] = useState<OnboardingStep | null>(() => {
+    const signedIn = Boolean(loadAccountSession());
+    const step = initialOnboardingStep(parseOnboardingStored(safeLocalGet(ONBOARDING_KEY)), {
+      hasName: Boolean(getProfile().name),
+      signedIn,
+    });
+    if (signedIn && step) {
+      onboardingAfterPullRef.current = true;
+      return null;
+    }
+    return step;
+  });
+  const setOnboardingStep = useCallback((step: OnboardingStep | null) => {
+    setOnboardingStepState(step);
+    try {
+      window.localStorage.setItem(ONBOARDING_KEY, step ?? 'done');
+    } catch {
+      // storage full: shown again next launch at worst
+    }
+  }, []);
   const [deviceSettings, setDeviceSettings] = useState<DeviceSettings>(() => loadDeviceSettings());
   const [appVersion, setAppVersion] = useState<string>(() =>
     typeof __APP_VERSION__ === 'string' ? __APP_VERSION__ : ''
@@ -462,7 +493,11 @@ export default function App() {
     if (!accountSession) return;
     flushPurchaseReceipts().catch(() => {});
     // 1.3.3: name + avatar follow the account (merge, then push a newer local edit)
-    void pullProfile();
+    void pullProfile().then(() => {
+      if (!onboardingAfterPullRef.current) return;
+      onboardingAfterPullRef.current = false;
+      if (!getProfile().name) setOnboardingStepState('profile');
+    });
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [accountSession?.userId]);
   useEffect(() => {
@@ -1398,6 +1433,25 @@ export default function App() {
     []
   );
 
+  const onboardingStepRef = useRef(onboardingStep);
+  onboardingStepRef.current = onboardingStep;
+  // 1.3.3 paid rename: a charge the server confirmed is taken from the local balance once per nonce
+  useEffect(() => {
+    setNameChargeHandler((charged) => {
+      setState((prev) => ({ ...prev, coins: Math.max(0, prev.coins - charged) }));
+    });
+    return () => setNameChargeHandler(null);
+  }, []);
+  const prepareRename = useCallback(async () => {
+    if (!accountSession) return;
+    const res = await syncCloudProgress(accountSession, latestStateRef.current, { force: true });
+    if (res.ok) applyServerClamp(res.uploadedCoins, res.serverCoins);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [accountSession, applyServerClamp]);
+  const chargeLocalRename = useCallback((cost: number) => {
+    setState((prev) => ({ ...prev, coins: Math.max(0, prev.coins - cost) }));
+  }, []);
+
   const handleAccountAuthSuccess = async (result: Extract<AccountAuthResult, { ok: true }>) => {
     setAccountModalMode(null);
     setAccountSession(result.session);
@@ -1406,6 +1460,13 @@ export default function App() {
       ? mergeCloudSnapshotIntoPlayerState(state, result.restoredSnapshot)
       : state;
     setState({ ...baseState, cloudPromptDismissed: true });
+
+    // 1.3.3 onboarding: after a Gmail sign-in, the account's name ends it; otherwise only the name box opens
+    if (onboardingStepRef.current) {
+      await pullProfile().catch(() => {});
+      const next = stepAfterSignIn(onboardingStepRef.current, Boolean(getProfile().name));
+      setOnboardingStep(next);
+    }
 
     const hadBonus = baseState.accountLinkBonusClaimed;
     await collectServerRewards('login');
@@ -2270,8 +2331,27 @@ export default function App() {
         {profileEditOpen && (
           <ProfileEditModal
             signedIn={Boolean(accountSession)}
+            coins={state.coins}
+            onPrepareRename={prepareRename}
+            onLocalCharge={chargeLocalRename}
             onSaved={(msg) => showToastMessage(msg)}
             onClose={() => setProfileEditOpen(false)}
+          />
+        )}
+
+        {/* 1.3.3 first-launch onboarding: Gmail or guest, then ONLY the compact name + avatar box */}
+        {!showIntro && onboardingStep === 'choose' && !accountModalMode && (
+          <OnboardingModal onGuest={() => setOnboardingStep('profile')} />
+        )}
+        {!showIntro && onboardingStep === 'profile' && !profileEditOpen && (
+          <ProfileEditModal
+            variant="onboarding"
+            signedIn={Boolean(accountSession)}
+            coins={state.coins}
+            onPrepareRename={prepareRename}
+            onLocalCharge={chargeLocalRename}
+            onSaved={(msg) => showToastMessage(msg)}
+            onClose={() => setOnboardingStep(null)}
           />
         )}
 

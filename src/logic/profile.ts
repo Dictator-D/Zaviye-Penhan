@@ -93,7 +93,32 @@ export const PROFILE_SERVER_ERRORS_FA: Record<string, string> = {
   rate_limited: 'امروز چند بار نامت رو عوض کردی؛ فردا دوباره امتحان کن.',
   no_photo: 'عکس پروفایل هنوز بارگذاری نشده؛ دوباره امتحان کن.',
   invalid_avatar: 'این چهره قابل انتخاب نیست.',
+  payment_required: 'تغییر نام ۵۰۰ سکه هزینه داره؛ دوباره «ذخیره» رو بزن.',
+  not_enough_coins: 'برای تغییر نام ۵۰۰ سکه در ذخیره ابری لازمه.',
 };
+
+/**
+ * 1.3.3 (migration 019): the first name is free (onboarding); changing an existing name costs this many coins.
+ * Signed in: the server takes the coins from the cloud save in the same transaction as the rename.
+ * Guest: the coins are taken from the local balance.
+ */
+export const NAME_CHANGE_COST = 500;
+
+/** Coins a rename from `currentName` to `nextName` costs (0 = first name / unchanged). */
+export function nameChangeCost(currentName: string, nextName: string, cost = NAME_CHANGE_COST): number {
+  const cur = currentName.normalize('NFC').trim();
+  const next = nextName.normalize('NFC').trim();
+  if (!cur || !next || cur === next) return 0;
+  return Math.max(0, Math.floor(cost));
+}
+
+/** Server answer of a paid rename: what was charged (once per nonce) — 0 when nothing was charged. */
+export function parseNameCharge(data: unknown): { charged: number; nonce: string | null; duplicate: boolean } {
+  if (!data || typeof data !== 'object') return { charged: 0, nonce: null, duplicate: false };
+  const d = data as Record<string, unknown>;
+  const charged = typeof d.charged === 'number' && d.charged > 0 && d.charged <= 100000 ? Math.floor(d.charged) : 0;
+  return { charged, nonce: typeof d.nonce === 'string' ? d.nonce : null, duplicate: d.duplicate === true };
+}
 
 function toFa(n: number): string {
   return String(n).replace(/[0-9]/g, (d) => '۰۱۲۳۴۵۶۷۸۹'[Number(d)]);
