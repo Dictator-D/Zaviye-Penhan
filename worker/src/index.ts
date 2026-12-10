@@ -105,7 +105,7 @@ const MODEL_THINKING: Record<string, Record<string, unknown> | undefined> = {
   'gemini-3-flash-preview': { thinkingLevel: 'minimal' },
 };
 const SUPABASE_URL = 'https://upfacxrhhpjevcreuwft.supabase.co';
-const API_REVISION = '2026-12-10-myket-enforce';
+const API_REVISION = '2026-12-10-perf';
 
 const PBKDF2_ITERATIONS = 100_000; // Workers WebCrypto maximum
 const TOKEN_TTL_SEC = 60 * 60 * 24 * 180; // 180 days
@@ -267,7 +267,35 @@ interface ProbeOverride {
 }
 
 /** If the first model has not answered after this long, the next model is started in parallel. */
-const HEDGE_AFTER_MS = 2800;
+const HEDGE_AFTER_MS = 2000;
+const MAX_PARALLEL_MODELS = 3;
+
+/**
+ * Model health (per isolate, 2026-12-10 perf pass): a model that just failed with an overload / outage
+ * (HTTP 5xx, 429, 404, timeout) is moved to the back of the chain for a short while, so the next questions
+ * go straight to a model that is answering instead of waiting for the sick one first (live probe 2026-12-10:
+ * gemini-3.1-flash-lite answered HTTP 503 after 1.7-3 s or hung 6 s, while flash-lite-latest answered in ~1 s).
+ * A success clears the mark. Bad/unparseable answers are not counted (that is the prompt, not the model).
+ * Probe requests (admin X-Probe) keep their exact chain.
+ */
+const MODEL_DEMOTE_MS = 45_000;
+const MODEL_DEMOTE_404_MS = 10 * 60_000;
+const modelSickUntil = new Map<string, number>();
+function noteModelResult(model: string, err: unknown): void {
+  if (err === null) {
+    modelSickUntil.delete(model);
+    return;
+  }
+  const msg = err instanceof Error ? err.message : String(err);
+  if (/unusable response|empty response|HTTP 400/.test(msg)) return;
+  modelSickUntil.set(model, Date.now() + (/HTTP 404/.test(msg) ? MODEL_DEMOTE_404_MS : MODEL_DEMOTE_MS));
+}
+function healthyFirst(chain: readonly string[]): readonly string[] {
+  const now = Date.now();
+  const sick = (m: string) => (modelSickUntil.get(m) ?? 0) > now;
+  if (!chain.some(sick)) return chain;
+  return [...chain.filter((m) => !sick(m)), ...chain.filter(sick)];
+}
 
 class ModelError extends Error {}
 
@@ -336,7 +364,7 @@ async function callOneModel<T>(
  * Calls the model chain until one returns a usable answer (validated by `accept`).
  *  - unparseable / off-schema output moves to the next model (never a silent default verdict)
  *  - a failing model hands over to the next one immediately
- *  - hedging: if the first model is still silent after HEDGE_AFTER_MS, the next model starts in
+ *  - hedging (progressive since 2026-12-10, up to 3 at once): if the running model is still silent after HEDGE_AFTER_MS, the next model starts in
  *    parallel and the first usable answer wins (the loser is aborted). This cuts the tail
  *    latency when Google's primary model is overloaded (observed 2026-12-09: 3-6 s, 503s).
  *  - the whole chain respects AI_DEADLINE_MS (the shipped client aborts at 9 s)
@@ -349,7 +377,7 @@ async function callGeminiWithFallback<T>(
 ): Promise<GeminiCallResult<T>> {
   if (!env.GEMINI_API_KEY) throw new Error('GEMINI_KEY_UNCONFIGURED');
   const startedAt = Date.now();
-  const chain: readonly string[] = probe?.models?.length ? probe.models : MODEL_CHAIN;
+  const chain: readonly string[] = probe?.models?.length ? probe.models : healthyFirst(MODEL_CHAIN);
   const all = new AbortController();
 
   return new Promise<GeminiCallResult<T>>((resolve, reject) => {
@@ -380,16 +408,23 @@ async function callGeminiWithFallback<T>(
       const budget = index === 0 ? Math.min(MODEL_TIMEOUT_MS, remaining) : remaining;
       active++;
       callOneModel(env, model, body, accept, thinking, budget, all.signal).then(
-        (value) => finish(() => resolve({ value, modelUsed: model })),
+        (value) => {
+          if (!probe) noteModelResult(model, null);
+          finish(() => resolve({ value, modelUsed: model }));
+        },
         (err) => {
+          if (!done && !probe) noteModelResult(model, err);
           active--;
           lastError = err instanceof Error ? err.message : String(err);
           launch();
         }
       );
-      if (index === 0 && chain.length > 1) {
+      // progressive hedge: while the running model(s) stay silent, start the next one every HEDGE_AFTER_MS
+      // (at most MAX_PARALLEL_MODELS at once); the first usable answer wins and the rest are aborted
+      if (next < chain.length) {
+        if (hedgeTimer) clearTimeout(hedgeTimer);
         hedgeTimer = setTimeout(() => {
-          if (!done && active > 0 && next === 1) launch();
+          if (!done && active > 0 && active < MAX_PARALLEL_MODELS) launch();
         }, HEDGE_AFTER_MS);
       }
     };
@@ -542,11 +577,12 @@ async function handleInterrogate(req: Request, env: Env, ctx: ExecutionContext):
   if (!body || !question || question.length > 350) return json({ error: 'درخواست نامعتبر است.' }, 400);
   const clientMsgId = validClientMsgId(body.clientMsgId ?? req.headers.get('X-Client-Msg-Id'));
   const idemKey = clientMsgId ? `q:${String(body.caseId)}:${clientMsgId}` : null;
-  if (idemKey) {
-    const replay = await readReplay(env, idemKey);
-    if (replay) return aiReply(replay, 200, true);
-  }
-  const caseItem = await resolveCase(env, body.caseId, body.caseContext);
+  // replay lookup (D1) and case lookup (memo/KV) run in parallel; a stored reply still wins first
+  const [replay, caseItem] = await Promise.all([
+    idemKey ? readReplay(env, idemKey) : Promise.resolve(null),
+    resolveCase(env, body.caseId, body.caseContext),
+  ]);
+  if (replay) return aiReply(replay, 200, true);
   if (!caseItem) return json({ error: 'پرونده مورد نظر یافت نشد.' }, 404);
 
   const prompt = `عنوان پرونده: ${caseItem.title}
@@ -610,11 +646,12 @@ async function handleVerdict(req: Request, env: Env, ctx: ExecutionContext): Pro
   if (!body || !answer || answer.length > 600) return json({ error: 'پاسخ نامعتبر است.' }, 400);
   const clientMsgId = validClientMsgId(body.clientMsgId ?? req.headers.get('X-Client-Msg-Id'));
   const idemKey = clientMsgId ? `v:${String(body.caseId)}:${clientMsgId}` : null;
-  if (idemKey) {
-    const replay = await readReplay(env, idemKey);
-    if (replay) return aiReply(replay, 200, true);
-  }
-  const caseItem = await resolveCase(env, body.caseId, body.caseContext);
+  // replay lookup (D1) and case lookup (memo/KV) run in parallel; a stored reply still wins first
+  const [replay, caseItem] = await Promise.all([
+    idemKey ? readReplay(env, idemKey) : Promise.resolve(null),
+    resolveCase(env, body.caseId, body.caseContext),
+  ]);
+  if (replay) return aiReply(replay, 200, true);
   if (!caseItem) return json({ error: 'پرونده مورد نظر یافت نشد.' }, 404);
 
   const prompt = `عنوان پرونده: ${caseItem.title}
@@ -1279,15 +1316,37 @@ async function rpcJson(res: Response): Promise<Record<string, unknown> | null> {
 
 /** GET /api/rewards/config — client-safe config (telegram reward on/off, channel, bot). */
 let rewardConfigMemo: { at: number; body: string } | null = null;
-async function handleRewardConfig(env: Env): Promise<Response> {
-  const now = Date.now();
-  if (!rewardConfigMemo || now - rewardConfigMemo.at > 30_000) {
-    const res = await supabaseRpc(env, 'zp_reward_config', {});
-    const data = await rpcJson(res);
-    if (!data) return json({ giftCodes: true, telegram: { enabled: false } }, 200, { 'Cache-Control': 'no-store' });
-    rewardConfigMemo = { at: now, body: JSON.stringify(data) };
+let rewardConfigRefresh: Promise<boolean> | null = null;
+const REWARD_CONFIG_FRESH_MS = 30_000;
+/** Within this age a stale copy is served at once and refreshed in the background (perf pass 2026-12-10). */
+const REWARD_CONFIG_STALE_MS = 5 * 60_000;
+function refreshRewardConfig(env: Env): Promise<boolean> {
+  if (!rewardConfigRefresh) {
+    rewardConfigRefresh = (async () => {
+      try {
+        const data = await rpcJson(await supabaseRpc(env, 'zp_reward_config', {}, 4000));
+        if (!data) return false;
+        rewardConfigMemo = { at: Date.now(), body: JSON.stringify(data) };
+        return true;
+      } catch {
+        return false;
+      }
+    })().finally(() => {
+      rewardConfigRefresh = null;
+    });
   }
-  return new Response(rewardConfigMemo.body, {
+  return rewardConfigRefresh;
+}
+async function handleRewardConfig(env: Env, ctx: ExecutionContext): Promise<Response> {
+  const age = rewardConfigMemo ? Date.now() - rewardConfigMemo.at : Infinity;
+  if (age > REWARD_CONFIG_FRESH_MS) {
+    if (age < REWARD_CONFIG_STALE_MS) ctx.waitUntil(refreshRewardConfig(env).then(() => undefined));
+    else await refreshRewardConfig(env);
+    // database unreachable and nothing cached: same client-safe default as before
+  }
+  const memo = rewardConfigMemo as { at: number; body: string } | null;
+  if (!memo) return json({ giftCodes: true, telegram: { enabled: false } }, 200, { 'Cache-Control': 'no-store' });
+  return new Response(memo.body, {
     status: 200,
     headers: { 'Content-Type': 'application/json; charset=utf-8', 'Cache-Control': 'public, max-age=60', ...CORS_HEADERS },
   });
@@ -1519,14 +1578,20 @@ async function handlePurchaseVerify(req: Request, env: Env, ctx: ExecutionContex
     return json({ ok: false, error: 'bad_request', final: true }, 400);
   }
   if (!env.MYKET_RSA_PUBLIC_KEY) return json({ ok: false, error: 'unavailable' }, 503);
-  let userId: string | null;
-  try {
-    userId = await verifiedUserId(env, g.jwt);
-  } catch {
-    return json({ ok: false, error: 'unavailable' }, 503);
-  }
-  if (!userId) return json({ ok: false, error: 'not_authenticated' }, 401);
+  // perf pass 2026-12-10: the Supabase token check, the local RSA check and (for a valid receipt) the Myket
+  // server call now overlap instead of running one after another. Decisions and their order are unchanged:
+  // 503/401 first, then receipt errors, then the Myket answer.
+  const userIdP: Promise<string | null | 'ERR'> = verifiedUserId(env, g.jwt).catch(() => 'ERR' as const);
   const checked = await checkMyketReceipt(env, sku, b.originalJson, b.signature);
+  const apiMode = myketApiMode(env.MYKET_API_MODE, env.MYKET_ACCESS_TOKEN);
+  const apiP =
+    checked.ok && apiMode !== 'off'
+      ? verifyWithMyketApi(MYKET_PACKAGE_NAME, sku, checked.data.purchaseToken, env.MYKET_ACCESS_TOKEN!)
+      : null;
+  const uid = await userIdP;
+  if (uid === 'ERR') return json({ ok: false, error: 'unavailable' }, 503);
+  if (!uid) return json({ ok: false, error: 'not_authenticated' }, 401);
+  const userId: string = uid;
   if (!checked.ok) {
     if (FORGED_RECEIPT_ERRORS.has(checked.error)) await flagForgedReceipt(env, userId, sku, checked.error, b.originalJson, b.signature);
     else secLog(env, ctx, secRow(req, 'purchase_rejected', '/api/purchases/verify', g.jwt, { sku, error: checked.error }, userId));
@@ -1535,9 +1600,8 @@ async function handlePurchaseVerify(req: Request, env: Env, ctx: ExecutionContex
   // Server-to-server check with Myket (MYKET_API_MODE + MYKET_ACCESS_TOKEN). Balanced enforce: a purchase is refused
   // ONLY when Myket definitively says it is not a real purchase; Myket down / slow / 5xx / 429 / 401-403 fails open
   // (the RSA-verified receipt is credited as before). Replay protection stays in zp_srv_record_purchase (token_used).
-  const apiMode = myketApiMode(env.MYKET_API_MODE, env.MYKET_ACCESS_TOKEN);
-  if (apiMode !== 'off') {
-    const api = await verifyWithMyketApi(MYKET_PACKAGE_NAME, sku, checked.data.purchaseToken, env.MYKET_ACCESS_TOKEN!);
+  if (apiP) {
+    const api = await apiP;
     if (api.state === 'not_purchased') {
       secLog(env, ctx, secRow(req, 'myket_api_rejected', '/api/purchases/verify', g.jwt, { sku, detail: api.detail, mode: apiMode }, userId));
       if (myketApiDecision(apiMode, api) === 'refuse') {
@@ -1558,6 +1622,8 @@ async function handlePurchaseVerify(req: Request, env: Env, ctx: ExecutionContex
       }
     }
   }
+  // lock gate (read-only) is fetched alongside the purchase record; it is only consulted when the record succeeded
+  const gateP = supabaseServiceRpc(env, 'zp_srv_user_gate', { p_token: env.ADMIN_TOKEN, p_user: userId }).then(rpcJson, () => null);
   const r = await rpcJson(
     await supabaseRpc(env, 'zp_srv_record_purchase', {
       p_token: env.ADMIN_TOKEN,
@@ -1574,7 +1640,7 @@ async function handlePurchaseVerify(req: Request, env: Env, ctx: ExecutionContex
   }
   if (r.ok) {
     // real money is always recorded; a locked account gets its coins only after an unlock (the app retries)
-    const gate = await rpcJson(await supabaseServiceRpc(env, 'zp_srv_user_gate', { p_token: env.ADMIN_TOKEN, p_user: userId }));
+    const gate = await gateP;
     if (gate && gate.locked === true) {
       secLog(env, ctx, secRow(req, 'purchase_while_locked', '/api/purchases/verify', g.jwt, { sku }, userId));
       return gate.mode === 'network'
@@ -1664,7 +1730,7 @@ const router = {
       if (pathname === '/api/notifications/broadcast' && req.method === 'GET') return handleBroadcast(req, env);
       if (pathname === '/api/admin/notify' && req.method === 'POST') return handleAdminNotify(req, env);
 
-      if (pathname === '/api/rewards/config' && req.method === 'GET') return handleRewardConfig(env);
+      if (pathname === '/api/rewards/config' && req.method === 'GET') return handleRewardConfig(env, ctx);
       if (pathname === '/api/rewards/redeem' && req.method === 'POST') return handleRedeem(req, env, ctx);
       if (pathname === '/api/rewards/telegram/start' && req.method === 'POST') return handleTelegramStart(req, env, ctx);
       if (pathname === '/api/rewards/telegram/claim' && req.method === 'POST') return handleTelegramClaim(req, env, ctx);
