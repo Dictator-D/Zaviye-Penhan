@@ -92,6 +92,8 @@ export async function fetchSocialState(): Promise<{ state: SocialState } | { err
 /* ------------------------------------------------------------------ friends */
 export const inviteFriend = (playerNo: string) => call('zp_friend_invite', { p_player_no: playerNo });
 export const respondFriend = (link: number, accept: boolean) => call('zp_friend_respond', { p_link_id: link, p_accept: accept });
+/** 1.3.3 part 3 (migration 020): another player's public card + basic stats by numeric id */
+export const viewPlayer = (playerNo: string) => call('zp_view_player', { p_player_no: playerNo });
 export const removeFriend = (playerNo: string) => call('zp_friend_remove', { p_player_no: playerNo });
 
 /* ------------------------------------------------------------------ rooms */

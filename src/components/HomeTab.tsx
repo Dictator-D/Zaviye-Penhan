@@ -22,8 +22,7 @@ import {
   GoldMedallionCoinIcon,
   LuckyWheelEmblemIcon,
   SparkleBadgeIcon,
-  TreasureChestIcon,
-} from './icons/DetectiveIcons';
+  TreasureChestIcon, PeopleIcon } from './icons/DetectiveIcons';
 import { soundEngine } from '../audio/soundEngine';
 import { getCaseMood } from '../logic/caseMood';
 import './homeVisuals.css';
@@ -96,6 +95,8 @@ interface HomeTabProps {
   seasonTwoTitle: string;
   isAccountLinked: boolean;
   onOpenCase: (caseId: number) => void;
+  /** 1.3.3 part 3: «اتاق بازی» in the middle of the case-start card → social hub, rooms section */
+  onOpenGameRoom?: () => void;
   onGoToStages: (season?: 's1' | 's2') => void;
   onOpenDailyStreakModal: () => void;
   onClaimDailyChest: () => void;
@@ -111,6 +112,7 @@ export const HomeTab: React.FC<HomeTabProps> = ({
   seasonTwoTitle,
   isAccountLinked,
   onOpenCase,
+  onOpenGameRoom,
   onGoToStages,
   onOpenDailyStreakModal,
   onClaimDailyChest,
@@ -420,6 +422,23 @@ export const HomeTab: React.FC<HomeTabProps> = ({
             </p>
           </div>
 
+          {/* 1.3.3 part 3: «اتاق بازی» in the middle of the case-start card */}
+          {onOpenGameRoom && (
+            <div className="flex justify-center">
+              <button
+                type="button"
+                data-testid="home-game-room"
+                onClick={() => {
+                  soundEngine.playClick();
+                  onOpenGameRoom();
+                }}
+                className="btn-3d btn-3d-mint h-[40px] px-5 rounded-[15px] text-[13px] font-black flex items-center justify-center gap-2 cursor-pointer"
+              >
+                <PeopleIcon size={18} />
+                <span>اتاق بازی</span>
+              </button>
+            </div>
+          )}
           {/* Compact 3-Stat Horizontal Strip (8px gap, clean padding) */}
           <div className="grid grid-cols-3 gap-2 pt-1">
             <div className="min-h-[36px] rounded-full bg-[#1D273D] border border-[#263450] px-2.5 py-1 flex items-center justify-center gap-1 text-[10.5px] font-extrabold text-[#FBBF24] tabular-nums whitespace-nowrap">

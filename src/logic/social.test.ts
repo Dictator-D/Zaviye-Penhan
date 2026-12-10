@@ -95,3 +95,15 @@ test('messages, avatars, labels', () => {
   assert.deepEqual(avatarChoiceFor({ avatar: 'evil', photo_path: null }, () => ''), { kind: 'default' });
   assert.equal(cardLabel({ name: null, no: 12345678 }), 'کارآگاه ۱۲۳۴ ۵۶۷۸');
 });
+
+import { parsePlayerView } from './social';
+test('part3: parsePlayerView keeps only public fields and clamps stats', () => {
+  const v = parsePlayerView({ ok: true, me: false, friend: 'pending_in', player: { no: 12345678, name: 'آرش', avatar: 'p02', photo_path: null }, stats: { xp: 1200, solved: -3, stars: 9 } });
+  assert.ok(v);
+  assert.equal(v!.card.no, 12345678);
+  assert.equal(v!.friend, 'pending_in');
+  assert.deepEqual(v!.stats, { xp: 1200, solved: 0, stars: 9 });
+  assert.equal(parsePlayerView({ ok: true, friend: 'weird', player: { no: 1 } })!.friend, 'none');
+  assert.equal(parsePlayerView({ ok: false }), null);
+  assert.equal(parsePlayerView(null), null);
+});

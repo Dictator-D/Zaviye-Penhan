@@ -709,6 +709,16 @@ export const CopyIcon: React.FC<IconProps> = ({ className = '', size = 16 }) => 
   </svg>
 );
 
+/** 1.3.3 part 3: social hub / game room entry (two detectives) */
+export const PeopleIcon: React.FC<IconProps> = ({ className = '', size = 18 }) => (
+  <svg width={size} height={size} viewBox="0 0 24 24" fill="none" className={`shrink-0 ${className}`} aria-hidden="true">
+    <circle cx="9" cy="8" r="3.4" stroke="currentColor" strokeWidth="2.2" />
+    <path d="M3 19.5C3.6 16.4 6 14.6 9 14.6C12 14.6 14.4 16.4 15 19.5" stroke="currentColor" strokeWidth="2.2" strokeLinecap="round" />
+    <path d="M15.6 5.2C17.3 5.5 18.5 6.9 18.5 8.6C18.5 10.3 17.3 11.7 15.6 12" stroke="currentColor" strokeWidth="2.2" strokeLinecap="round" />
+    <path d="M17.6 14.9C19.4 15.5 20.6 17 21 19.2" stroke="currentColor" strokeWidth="2.2" strokeLinecap="round" />
+  </svg>
+);
+
 export const BellIcon: React.FC<IconProps> = ({ className = '', size = 18 }) => (
   <svg width={size} height={size} viewBox="0 0 24 24" fill="none" className={`shrink-0 ${className}`} aria-hidden="true">
     <path d="M18 15V10.5C18 7.2 15.3 4.5 12 4.5C8.7 4.5 6 7.2 6 10.5V15L4 17.5H20L18 15Z" fill="currentColor" />

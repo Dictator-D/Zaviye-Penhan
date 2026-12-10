@@ -306,3 +306,42 @@ export const INVITE_STATUS_FA: Record<InviteStatus, string> = {
   accepted: 'پذیرفته شد',
   rejected: 'رد شد',
 };
+
+/* ---------------------------------------------------------------- 1.3.3 part 3: view a player by id (migration 020) */
+export type FriendRelation = 'none' | 'friends' | 'pending_out' | 'pending_in' | 'rejected_out';
+export interface PlayerView {
+  card: PlayerCard;
+  me: boolean;
+  friend: FriendRelation;
+  stats: { xp: number; solved: number; stars: number };
+}
+
+const num = (v: unknown, max: number) => (typeof v === 'number' && Number.isFinite(v) ? Math.min(Math.max(Math.floor(v), 0), max) : 0);
+
+export function parsePlayerView(data: unknown): PlayerView | null {
+  if (!data || typeof data !== 'object') return null;
+  const d = data as Record<string, unknown>;
+  const p = d.player as Record<string, unknown> | undefined;
+  if (d.ok !== true || !p || typeof p.no !== 'number') return null;
+  const s = (d.stats as Record<string, unknown> | undefined) ?? {};
+  const rel = d.friend;
+  return {
+    card: {
+      no: p.no,
+      name: typeof p.name === 'string' && p.name ? p.name : null,
+      avatar: typeof p.avatar === 'string' ? p.avatar : null,
+      photo_path: typeof p.photo_path === 'string' ? p.photo_path : null,
+    },
+    me: d.me === true,
+    friend: rel === 'friends' || rel === 'pending_out' || rel === 'pending_in' || rel === 'rejected_out' ? rel : 'none',
+    stats: { xp: num(s.xp, 10_000_000), solved: num(s.solved, 100_000), stars: num(s.stars, 300_000) },
+  };
+}
+
+export const FRIEND_RELATION_FA: Record<FriendRelation, string> = {
+  none: '',
+  friends: 'دوست شما',
+  pending_out: 'دعوت فرستاده شده',
+  pending_in: 'برات درخواست دوستی فرستاده',
+  rejected_out: 'دعوت رد شده',
+};

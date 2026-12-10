@@ -53,6 +53,7 @@ import { soundEngine } from '../audio/soundEngine';
 import { PlayerAvatar } from './avatars/PlayerAvatar';
 import { CheckIcon, CloseIcon, CopyIcon } from './icons/DetectiveIcons';
 import { useAndroidBack } from './useAndroidBack';
+import { PlayerProfileSheet } from './PlayerProfileSheet';
 
 interface SocialModalProps {
   state: PlayerState;
@@ -62,6 +63,8 @@ interface SocialModalProps {
   /** a co-op case was solved: collect the server bonus (zp_claim_coin_grants) */
   onCoopSolved: () => void;
   onClose: () => void;
+  /** 1.3.3 part 3: which section opens first (home «اتاق بازی» → room) */
+  initialTab?: 'friends' | 'room';
 }
 
 const VERDICT_FA: Record<VerdictType, string> = { yes: 'بله', no: 'نه', close: 'نزدیکی', irrelevant: 'بی‌ربط' };
@@ -112,8 +115,20 @@ const Note: React.FC<{ msg: { ok: boolean; text: string } | null }> = ({ msg }) 
     </p>
   ) : null;
 
-export const SocialModal: React.FC<SocialModalProps> = ({ state, allCases, signedIn, onSignIn, onCoopSolved, onClose }) => {
-  useAndroidBack(onClose);
+export const SocialModal: React.FC<SocialModalProps> = ({
+  state,
+  allCases,
+  signedIn,
+  onSignIn,
+  onCoopSolved,
+  onClose,
+  initialTab = 'friends',
+}) => {
+  // Back closes the top-most layer only (an open player profile / club page handles its own Back)
+  const overlayOpenRef = useRef(false);
+  useAndroidBack(() => {
+    if (!overlayOpenRef.current) onClose();
+  });
   const mountedRef = useRef(true);
   useEffect(() => {
     mountedRef.current = true;
@@ -122,7 +137,10 @@ export const SocialModal: React.FC<SocialModalProps> = ({ state, allCases, signe
     };
   }, []);
 
-  const [tab, setTab] = useState<'friends' | 'room'>('friends');
+  const [tab, setTab] = useState<'friends' | 'room'>(initialTab);
+  // 1.3.3 part 3: another player's profile (by id, or tapping a friend / request / member)
+  const [viewingNo, setViewingNo] = useState<string | null>(null);
+  overlayOpenRef.current = viewingNo !== null;
   const [social, setSocial] = useState<SocialState>(() => (signedIn ? readCachedSocial() : EMPTY_SOCIAL));
   const [loading, setLoading] = useState(false);
   const [banner, setBanner] = useState<string | null>(null);
@@ -303,6 +321,34 @@ export const SocialModal: React.FC<SocialModalProps> = ({ state, allCases, signe
     if (await copyText(String(social.meNo))) flash('id');
   };
 
+  /** invite by id (form or profile sheet): local checks first, then the server; one at a time */
+  const inviteByNo = async (no: string): Promise<{ ok: boolean; text: string }> => {
+    if (social.meNo && String(social.meNo) === no) return { ok: false, text: socialMessage('self') };
+    if (social.friends.some((f) => String(f.no) === no)) return { ok: false, text: socialMessage('already_friends') };
+    if (social.outgoing.some((o) => String(o.no) === no && o.status === 'pending')) {
+      return { ok: false, text: socialMessage('already_pending') };
+    }
+    const r = await inviteFriend(no);
+    if (!mountedRef.current) return { ok: false, text: '' };
+    if (!r.ok) {
+      soundEngine.playWrongBuzz();
+      return { ok: false, text: socialMessage(r.error) };
+    }
+    soundEngine.playCoinClink();
+    const card = (r.data.friend as PlayerCard | undefined) ?? { no: Number(no), name: null, avatar: null, photo_path: null };
+    const accepted = r.data.status === 'accepted';
+    setSocial((s) => {
+      const next = withLocalInvite(s, card, accepted ? 'accepted' : 'sent');
+      writeCachedSocial(next);
+      return next;
+    });
+    void refreshSocial();
+    return {
+      ok: true,
+      text: accepted ? `حالا با ${cardLabel(card)} دوستید!` : `دعوت برای ${cardLabel(card)} فرستاده شد؛ منتظر جوابش باش.`,
+    };
+  };
+
   const handleInvite = () =>
     run('invite', async () => {
       const no = parsePlayerNoInput(idInput);
@@ -311,41 +357,28 @@ export const SocialModal: React.FC<SocialModalProps> = ({ state, allCases, signe
         setInviteMsg({ ok: false, text: socialMessage('invalid_id') });
         return;
       }
-      if (social.meNo && String(social.meNo) === no) {
-        soundEngine.playWrongBuzz();
-        setInviteMsg({ ok: false, text: socialMessage('self') });
-        return;
-      }
-      if (social.friends.some((f) => String(f.no) === no)) {
-        setInviteMsg({ ok: false, text: socialMessage('already_friends') });
-        return;
-      }
-      if (social.outgoing.some((o) => String(o.no) === no && o.status === 'pending')) {
-        setInviteMsg({ ok: false, text: socialMessage('already_pending') });
-        return;
-      }
-      const r = await inviteFriend(no);
+      const res = await inviteByNo(no);
       if (!mountedRef.current) return;
-      if (!r.ok) {
-        soundEngine.playWrongBuzz();
-        setInviteMsg({ ok: false, text: socialMessage(r.error) });
-        return;
-      }
-      soundEngine.playCoinClink();
-      const card = (r.data.friend as PlayerCard | undefined) ?? { no: Number(no), name: null, avatar: null, photo_path: null };
-      const accepted = r.data.status === 'accepted';
-      setSocial((s) => {
-        const next = withLocalInvite(s, card, accepted ? 'accepted' : 'sent');
-        writeCachedSocial(next);
-        return next;
-      });
-      setIdInput('');
-      setInviteMsg({
-        ok: true,
-        text: accepted ? `حالا با ${cardLabel(card)} دوستید!` : `دعوت برای ${cardLabel(card)} فرستاده شد؛ منتظر جوابش باش.`,
-      });
-      void refreshSocial();
+      if (res.ok) setIdInput('');
+      if (res.text) setInviteMsg(res);
     });
+
+  const handleView = () => {
+    const no = parsePlayerNoInput(idInput);
+    if (!no) {
+      soundEngine.playWrongBuzz();
+      setInviteMsg({ ok: false, text: socialMessage('invalid_id') });
+      return;
+    }
+    soundEngine.playClick();
+    setViewingNo(no);
+  };
+
+  const openProfile = (no: number | null | undefined) => {
+    if (!no) return;
+    soundEngine.playClick();
+    setViewingNo(String(no));
+  };
 
   const handleRespond = (link: number, accept: boolean) =>
     run(`respond:${link}`, async () => {
@@ -611,7 +644,7 @@ export const SocialModal: React.FC<SocialModalProps> = ({ state, allCases, signe
                       void handleInvite();
                     }}
                   >
-                    <h3 className="text-sm font-black text-[#F8FAFC]">دعوت دوست با شناسه</h3>
+                    <h3 className="text-sm font-black text-[#F8FAFC]">شناسه بازیکن: دعوت یا دیدن پروفایل</h3>
                     <div className="flex gap-2">
                       <input
                         data-testid="social-invite-input"
@@ -638,6 +671,15 @@ export const SocialModal: React.FC<SocialModalProps> = ({ state, allCases, signe
                         {busyLabel('invite', 'ارسال دعوت', 'در حال ارسال…')}
                       </button>
                     </div>
+                    <button
+                      type="button"
+                      data-testid="social-view-profile"
+                      disabled={!idInput.trim()}
+                      onClick={handleView}
+                      className="btn-3d btn-3d-navy w-full h-[38px] rounded-[13px] text-[11px] font-black text-[#F8FAFC] cursor-pointer disabled:opacity-60"
+                    >
+                      مشاهده پروفایل این شناسه
+                    </button>
                     <Note msg={inviteMsg} />
                   </form>
 
@@ -671,11 +713,18 @@ export const SocialModal: React.FC<SocialModalProps> = ({ state, allCases, signe
                       <h3 className="text-sm font-black text-[#F8FAFC]">درخواست‌های دوستی</h3>
                       {social.incoming.map((r) => (
                         <div key={r.link} className="flex items-center gap-2.5">
-                          <Avatar card={r} size={34} />
-                          <div className="flex-1 min-w-0">
-                            <div dir="auto" className="text-xs font-black text-[#F8FAFC] truncate">{cardLabel(r)}</div>
-                            <div dir="ltr" className="text-[10px] font-bold text-[#94A3B8] tabular-nums text-right">{toPersianDigits(formatPlayerNo(r.no))}</div>
-                          </div>
+                          <button
+                            type="button"
+                            onClick={() => openProfile(r.no)}
+                            aria-label={`پروفایل ${cardLabel(r)}`}
+                            className="flex-1 min-w-0 flex items-center gap-2.5 text-right cursor-pointer"
+                          >
+                            <Avatar card={r} size={34} />
+                            <span className="flex-1 min-w-0">
+                              <span dir="auto" className="block text-xs font-black text-[#F8FAFC] truncate">{cardLabel(r)}</span>
+                              <span dir="ltr" className="block text-[10px] font-bold text-[#94A3B8] tabular-nums text-right">{toPersianDigits(formatPlayerNo(r.no))}</span>
+                            </span>
+                          </button>
                           <button
                             type="button"
                             disabled={busy !== null}
@@ -709,11 +758,19 @@ export const SocialModal: React.FC<SocialModalProps> = ({ state, allCases, signe
                     ) : (
                       social.friends.map((f) => (
                         <div key={`${f.no}`} className="flex items-center gap-2.5">
-                          <Avatar card={f} size={34} online={f.online} />
-                          <div className="flex-1 min-w-0">
-                            <div dir="auto" className="text-xs font-black text-[#F8FAFC] truncate">{cardLabel(f)}</div>
-                            <div dir="ltr" className="text-[10px] font-bold text-[#94A3B8] tabular-nums text-right">{toPersianDigits(formatPlayerNo(f.no))}</div>
-                          </div>
+                          <button
+                            type="button"
+                            data-testid={`friend-row-${f.no}`}
+                            onClick={() => openProfile(f.no)}
+                            aria-label={`پروفایل ${cardLabel(f)}`}
+                            className="flex-1 min-w-0 flex items-center gap-2.5 text-right cursor-pointer"
+                          >
+                            <Avatar card={f} size={34} online={f.online} />
+                            <span className="flex-1 min-w-0">
+                              <span dir="auto" className="block text-xs font-black text-[#F8FAFC] truncate">{cardLabel(f)}</span>
+                              <span dir="ltr" className="block text-[10px] font-bold text-[#94A3B8] tabular-nums text-right">{toPersianDigits(formatPlayerNo(f.no))}</span>
+                            </span>
+                          </button>
                           {room?.status === 'lobby' && !room.members.some((m) => m.no === f.no) && (
                             <button
                               type="button"
@@ -847,11 +904,18 @@ export const SocialModal: React.FC<SocialModalProps> = ({ state, allCases, signe
                     <div className="space-y-2">
                       {room.members.map((m) => (
                         <div key={m.no} className="flex items-center gap-2.5">
-                          <Avatar card={m} size={32} online={m.online} />
-                          <div dir="auto" className="flex-1 min-w-0 text-xs font-black text-[#F8FAFC] truncate">
-                            {cardLabel(m)}
-                            {m.me && <span className="text-[#94A3B8] font-bold"> (تو)</span>}
-                          </div>
+                          <button
+                            type="button"
+                            onClick={() => openProfile(m.no)}
+                            aria-label={`پروفایل ${cardLabel(m)}`}
+                            className="flex-1 min-w-0 flex items-center gap-2.5 text-right cursor-pointer"
+                          >
+                            <Avatar card={m} size={32} online={m.online} />
+                            <span dir="auto" className="flex-1 min-w-0 text-xs font-black text-[#F8FAFC] truncate">
+                              {cardLabel(m)}
+                              {m.me && <span className="text-[#94A3B8] font-bold"> (تو)</span>}
+                            </span>
+                          </button>
                           {m.host && <span className="px-2 py-0.5 rounded-full bg-[#241E14] text-[#FBBF24] text-[10px] font-black">سازنده</span>}
                           {room.status === 'lobby' && !m.host && (
                             <span className={`px-2 py-0.5 rounded-full text-[10px] font-black ${m.ready ? 'bg-[#102428] text-[#2DD4BF]' : 'bg-[#151D2E] text-[#94A3B8]'}`}>
@@ -1052,6 +1116,9 @@ export const SocialModal: React.FC<SocialModalProps> = ({ state, allCases, signe
           )}
         </div>
       </motion.div>
+      {viewingNo && (
+        <PlayerProfileSheet playerNo={viewingNo} onClose={() => setViewingNo(null)} onInvite={inviteByNo} />
+      )}
     </div>
   );
 };

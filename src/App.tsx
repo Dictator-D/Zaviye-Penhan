@@ -242,6 +242,7 @@ export default function App() {
   const [profileModalOpen, setProfileModalOpen] = useState(false);
   // 1.3.3: friends + co-op rooms sheet, and the player's numeric id shown on the profile card
   const [socialOpen, setSocialOpen] = useState(false);
+  const [socialTab, setSocialTab] = useState<'friends' | 'room'>('friends');
   const [playerNo, setPlayerNo] = useState<number | null>(() => readCachedSocial().meNo);
   const [profileEditOpen, setProfileEditOpen] = useState(false);
   // 1.3.3: first-launch onboarding (Gmail or guest → compact name + avatar box)
@@ -2148,6 +2149,10 @@ export default function App() {
                         setState((prev) => ({ ...prev, activeCaseId: id }));
                         setOpenCaseId(id);
                       }}
+                      onOpenGameRoom={() => {
+                        setSocialTab('room');
+                        setSocialOpen(true);
+                      }}
                       onGoToStages={(season) => {
                         if (season) setSelectedSeason(season);
                         handleSelectTab('stages');
@@ -2323,7 +2328,6 @@ export default function App() {
             }}
             onEditProfile={() => setProfileEditOpen(true)}
             playerNo={accountSession ? playerNo : null}
-            onOpenSocial={() => setSocialOpen(true)}
             onClose={() => setProfileModalOpen(false)}
           />
         )}
@@ -2373,6 +2377,7 @@ export default function App() {
               setAccountModalMode('register');
             }}
             onCoopSolved={handleCoopSolved}
+            initialTab={socialTab}
             onClose={() => setSocialOpen(false)}
           />
         )}
