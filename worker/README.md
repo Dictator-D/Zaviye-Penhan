@@ -18,6 +18,7 @@ Live URL: https://zaviye-penhan-api.hh09981960321.workers.dev
 | `/api/purchases/check` | POST | receipt signature check without a ledger write (signed-out players); `/health.purchaseKeyFp` = key fingerprint |
 | `/api/telegram/webhook` | POST | Telegram bot webhook (secret_token derived from `TELEGRAM_BOT_TOKEN`) |
 | `/api/admin/gift-codes`, `/api/admin/telegram/setup` | POST | admin (`X-Admin-Token`) |
+| `/api/panel/auth/status`, `/api/panel/auth/pin`, `/api/panel/auth/logout`, `/api/panel/rpc` | POST | private admin app: Supabase JWT + allowlist + PIN session (`X-ZP-Admin-Session`) — see `docs/admin-panel.md` |
 | `/api/auth/register`, `/api/auth/login` | POST | mobile + password accounts (PBKDF2-SHA256, 100k iterations, random salt, lockout after 8 failures) |
 | `/api/cloud/sync` | POST | save progress (Bearer token) |
 | `/api/cloud/save` | GET | read progress (Bearer token) |

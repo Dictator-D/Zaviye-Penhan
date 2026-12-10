@@ -28,6 +28,14 @@ import {
   randomId,
   receiptOutcome,
 } from '../logic/rewards';
+import {
+  interpretChestRpc,
+  interpretWheelRpc,
+  withFallbackTimeout,
+  type ServerChestResult,
+  type ServerWheelMode,
+  type ServerWheelResult,
+} from '../logic/serverRewards';
 
 const SPEND_QUEUE_KEY = 'zavieh_penhan_spend_queue_v1';
 const RECEIPT_QUEUE_KEY = 'zavieh_penhan_receipt_queue_v1';
@@ -419,4 +427,36 @@ export async function reportAdReward(placement: string, coins: number): Promise<
   } catch {
     return 'offline';
   }
+}
+
+/* ----------------------------------------------------------------------------
+ * D. 1.3.2: server-picked daily chest + lucky wheel (migration 014)
+ *    Only when signed in and online; anything else → 'fallback' (local behaviour).
+ * -------------------------------------------------------------------------- */
+function looksOnline(): boolean {
+  try {
+    return typeof navigator === 'undefined' || navigator.onLine !== false;
+  } catch {
+    return true;
+  }
+}
+
+export async function claimDailyChestOnServer(dayHint: number): Promise<ServerChestResult> {
+  const sb = getSupabase();
+  if (!sb || !looksOnline() || !(await accessToken())) return { status: 'fallback' };
+  const call = (async (): Promise<ServerChestResult> => {
+    const { data, error } = await sb.rpc('zp_claim_daily_chest', { p_key: randomId(), p_day: dayHint });
+    return interpretChestRpc(data, error);
+  })();
+  return withFallbackTimeout<ServerChestResult>(call, { status: 'fallback' });
+}
+
+export async function spinWheelOnServer(mode: ServerWheelMode): Promise<ServerWheelResult> {
+  const sb = getSupabase();
+  if (!sb || !looksOnline() || !(await accessToken())) return { status: 'fallback' };
+  const call = (async (): Promise<ServerWheelResult> => {
+    const { data, error } = await sb.rpc('zp_spin_wheel', { p_key: randomId(), p_mode: mode });
+    return interpretWheelRpc(data, error);
+  })();
+  return withFallbackTimeout<ServerWheelResult>(call, { status: 'fallback' });
 }

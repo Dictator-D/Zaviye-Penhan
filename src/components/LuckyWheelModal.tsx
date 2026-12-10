@@ -22,12 +22,15 @@ import { soundEngine } from '../audio/soundEngine';
 
 export type WheelSpinMode = 'free' | 'ticket' | 'coins' | 'video_bonus';
 
+/** 1.3.2: the spin may be decided by the server (sliceIndex = server-picked prize). */
+export type WheelSpinStartResult = boolean | { allowed: boolean; sliceIndex?: number };
+
 interface LuckyWheelModalProps {
   state: PlayerState;
   adLoading: boolean;
   /** External trigger counter incremented when a rewarded video bonus spin completes */
   videoSpinTriggerKey: number;
-  onSpinStart: (mode: WheelSpinMode) => boolean;
+  onSpinStart: (mode: WheelSpinMode) => WheelSpinStartResult | Promise<WheelSpinStartResult>;
   onSpinComplete: (slice: WheelSlice, mode: WheelSpinMode) => void;
   onRequestVideoBonusSpin: () => void;
   onClose: () => void;
@@ -76,6 +79,8 @@ export const LuckyWheelModal: React.FC<LuckyWheelModalProps> = ({
   const rafRef = useRef<number | null>(null);
   const clapperTimeoutRef = useRef<number | null>(null);
   const prevVideoTriggerRef = useRef(videoSpinTriggerKey);
+  const spinPendingRef = useRef(false);
+  const mountedRef = useRef(true);
 
   useEffect(() => {
     const t = window.setInterval(() => setNowMs(Date.now()), 1000);
@@ -92,7 +97,9 @@ export const LuckyWheelModal: React.FC<LuckyWheelModalProps> = ({
   }, [isSpinning]);
 
   useEffect(() => {
+    mountedRef.current = true;
     return () => {
+      mountedRef.current = false;
       if (rafRef.current != null) cancelAnimationFrame(rafRef.current);
       if (clapperTimeoutRef.current != null) clearTimeout(clapperTimeoutRef.current);
     };
@@ -108,13 +115,27 @@ export const LuckyWheelModal: React.FC<LuckyWheelModalProps> = ({
     state.luckyWheelNextSpinAt > 0 &&
     state.luckyWheelAdUsedForWindowAt !== state.luckyWheelNextSpinAt;
 
-  const startWheelSpin = (mode: WheelSpinMode) => {
-    if (isSpinning) return;
-    const allowed = onSpinStart(mode);
-    if (!allowed) return;
+  const startWheelSpin = async (mode: WheelSpinMode) => {
+    if (isSpinning || spinPendingRef.current) return;
+    spinPendingRef.current = true;
+    let started: WheelSpinStartResult = false;
+    try {
+      started = await Promise.resolve(onSpinStart(mode));
+    } catch {
+      started = false;
+    } finally {
+      spinPendingRef.current = false;
+    }
+    const allowed = typeof started === 'boolean' ? started : started.allowed;
+    if (!allowed || !mountedRef.current) return;
+    const serverIndex = typeof started === 'object' ? started.sliceIndex : undefined;
 
     // 1. Choose winning slice FIRST so angle-to-prize sync is 100% exact
-    const winningSlice = pickWeightedWheelSlice();
+    //    (1.3.2: the server-picked prize when signed in and online, else the local weighted pick)
+    const winningSlice =
+      typeof serverIndex === 'number' && LUCKY_WHEEL_SLICES[serverIndex]
+        ? LUCKY_WHEEL_SLICES[serverIndex]
+        : pickWeightedWheelSlice();
     const extraSpins = 5 + Math.floor(Math.random() * 3); // 5, 6, or 7 full spins
     const startDeg = rotationRef.current;
     const targetDeg = computeTargetWheelRotation(startDeg, winningSlice.index, extraSpins);
@@ -174,7 +195,7 @@ export const LuckyWheelModal: React.FC<LuckyWheelModalProps> = ({
   }, [videoSpinTriggerKey]);
 
   const handlePrimarySpinTap = () => {
-    if (isSpinning) return;
+    if (isSpinning || spinPendingRef.current) return;
     if (readyForFreeSpin) {
       startWheelSpin('free');
     } else if (hasBonusTicket) {

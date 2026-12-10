@@ -79,8 +79,11 @@ import {
   redeemGiftCode,
   reportAdReward,
   startTelegramLink,
+  claimDailyChestOnServer,
+  spinWheelOnServer,
   type RewardConfig,
 } from './services/rewardsApi';
+import { SERVER_CHEST_ALREADY_CLAIMED_FA, SERVER_WHEEL_REFUSAL_FA } from './logic/serverRewards';
 import {
   AD_DAILY_LIMIT_TOAST_FA,
   adRewardGrantDecision,
@@ -131,10 +134,24 @@ import {
   type InboxNotification,
 } from './services/notificationInbox';
 import { InboxBell, InboxPanel, InboxPreview } from './components/NotificationInbox';
-import { LuckyWheelModal, type WheelSpinMode } from './components/LuckyWheelModal';
+import { LuckyWheelModal, type WheelSpinMode, type WheelSpinStartResult } from './components/LuckyWheelModal';
 import { AccountModal } from './components/AccountModal';
 import { SaveRewardHintBanner } from './components/SaveRewardHintBanner';
-import { getSupabase } from './services/supabaseClient';
+import { getSupabase, setClientContext } from './services/supabaseClient';
+import { notePlayActivity, notePlaySolved } from './services/playSession';
+import { getNativeVersionCode } from './native/androidBridges';
+import { getDeviceId } from './services/cloudAccount';
+import { reportIntegrity } from './services/integrity';
+
+// anti-tamper context (versionCode + install id) for every Supabase call; best effort, before first sync
+let playCtx: { device: string; build: number } = { device: '', build: 0 };
+Promise.all([getNativeVersionCode(), getDeviceId()])
+  .then(([build, device]) => {
+    playCtx = { device, build };
+    setClientContext(build || null, device || null);
+    void reportIntegrity();
+  })
+  .catch(() => {});
 import {
   CelebrationModal,
   type CelebrationModalConfig,
@@ -576,9 +593,37 @@ export default function App() {
 
   /* ==================== DAILY CHEST ==================== */
 
-  const handleClaimDailyChest = () => {
-    if (state.dailyChest.claimedToday) return;
-    const reward = getDailyChestReward(state.dailyChest.currentDay);
+  const chestClaimingRef = useRef(false);
+  const handleClaimDailyChest = async () => {
+    if (state.dailyChest.claimedToday || chestClaimingRef.current) return;
+    let day = state.dailyChest.currentDay;
+    let reward = getDailyChestReward(day);
+    // 1.3.2: signed in + online → the server decides (once per Tehran day, its own 7-day cycle);
+    // offline / signed out / server trouble → local chest as before (bounded by the cloud-save guard)
+    if (accountSession) {
+      chestClaimingRef.current = true;
+      const server = await claimDailyChestOnServer(day).catch(() => ({ status: 'fallback' as const }));
+      chestClaimingRef.current = false;
+      if (server.status === 'already_claimed') {
+        setState((prev) => ({
+          ...prev,
+          dailyChest: {
+            ...prev.dailyChest,
+            currentDay: server.day,
+            claimedToday: true,
+            nextResetAt: getNextMidnightTimestamp(Date.now()),
+          },
+        }));
+        soundEngine.playWrongBuzz();
+        showToastMessage(SERVER_CHEST_ALREADY_CLAIMED_FA);
+        return;
+      }
+      if (server.status === 'ok') {
+        day = server.day;
+        reward = server.coins;
+      }
+    }
+    const claimedDay = day;
     setState((prev) => {
       if (prev.dailyChest.claimedToday) return prev;
       return {
@@ -586,6 +631,7 @@ export default function App() {
         coins: prev.coins + reward,
         dailyChest: {
           ...prev.dailyChest,
+          currentDay: claimedDay,
           claimedToday: true,
           nextResetAt: getNextMidnightTimestamp(Date.now()),
         },
@@ -596,7 +642,7 @@ export default function App() {
       rewardType: 'coins',
       amount: reward,
       unitLabel: 'سکه طلایی',
-      sourceLabel: `صندوق روز ${toPersianDigits(state.dailyChest.currentDay)} با موفقیت باز شد!`,
+      sourceLabel: `صندوق روز ${toPersianDigits(claimedDay)} با موفقیت باز شد!`,
       boxKind: 'chest',
       flyCoinsOnClaim: true,
     });
@@ -766,43 +812,66 @@ export default function App() {
 
   /* ==================== 12-SLICE LUCKY WHEEL ==================== */
 
-  const handleWheelSpinStart = (mode: WheelSpinMode): boolean => {
+  const handleWheelSpinStart = async (mode: WheelSpinMode): Promise<WheelSpinStartResult> => {
+    // local checks first (same rules as before)
+    if (mode === 'free' && !isLuckyWheelReady(state.luckyWheelNextSpinAt, Date.now())) return false;
+    if (mode === 'ticket' && state.bonusWheelTickets <= 0) return false;
+    if (mode === 'coins' && state.coins < LUCKY_WHEEL_INSTANT_SPIN_COST) {
+      soundEngine.playWrongBuzz();
+      showToastMessage(`سکه کافی نداری! برای چرخش فوری به ۱۵۰ سکه نیاز است.`);
+      return false;
+    }
+
+    // 1.3.2: signed in + online → the server picks the prize and enforces the cooldown on server time;
+    // offline / signed out / server trouble → local pick as before (bounded by the cloud-save guard)
+    let sliceIndex: number | undefined;
+    let serverNextFreeAt = 0;
+    if (accountSession) {
+      const server = await spinWheelOnServer(mode).catch(() => ({ status: 'fallback' as const }));
+      if (server.status === 'refused') {
+        if (server.reason === 'cooldown' && server.nextFreeAt > 0) {
+          setState((prev) => ({ ...prev, luckyWheelNextSpinAt: server.nextFreeAt, luckyWheelAdUsedForWindowAt: 0 }));
+        }
+        soundEngine.playWrongBuzz();
+        showToastMessage(SERVER_WHEEL_REFUSAL_FA[server.reason]);
+        return false;
+      }
+      if (server.status === 'ok') {
+        sliceIndex = server.sliceIndex;
+        serverNextFreeAt = server.nextFreeAt;
+      }
+    }
+
     const now = Date.now();
     if (mode === 'free') {
-      if (!isLuckyWheelReady(state.luckyWheelNextSpinAt, now)) return false;
+      const nextAt = serverNextFreeAt > now ? serverNextFreeAt : now + LUCKY_WHEEL_COOLDOWN_MS;
       setState((prev) => ({
         ...prev,
-        luckyWheelNextSpinAt: now + LUCKY_WHEEL_COOLDOWN_MS,
+        luckyWheelNextSpinAt: nextAt,
         luckyWheelAdUsedForWindowAt: 0,
       }));
-      return true;
+      return { allowed: true, sliceIndex };
     }
 
     if (mode === 'ticket') {
-      if (state.bonusWheelTickets <= 0) return false;
       setState((prev) => ({
         ...prev,
         bonusWheelTickets: Math.max(0, prev.bonusWheelTickets - 1),
       }));
-      return true;
+      return { allowed: true, sliceIndex };
     }
 
     if (mode === 'coins') {
-      if (state.coins < LUCKY_WHEEL_INSTANT_SPIN_COST) {
-        soundEngine.playWrongBuzz();
-        showToastMessage(`سکه کافی نداری! برای چرخش فوری به ۱۵۰ سکه نیاز است.`);
-        return false;
-      }
       noteSpend(LUCKY_WHEEL_INSTANT_SPIN_COST, 'wheel_spin');
       setState((prev) => ({
         ...prev,
         coins: Math.max(0, prev.coins - LUCKY_WHEEL_INSTANT_SPIN_COST),
       }));
-      return true;
+      return { allowed: true, sliceIndex };
     }
 
     // video_bonus already validated by rewarded ad completion
-    return true;
+    return { allowed: true, sliceIndex };
   };
 
   const handleWheelSpinComplete = (slice: WheelSlice) => {
@@ -1288,6 +1357,7 @@ export default function App() {
     source: 'gemini' | 'offline',
     meta?: RecordQuestionMeta
   ) => {
+    notePlayActivity(caseId, playCtx.device, playCtx.build || undefined);
     const caseObj = allCases.find((c) => c.id === caseId);
     if (!caseObj) return;
 
@@ -1361,6 +1431,7 @@ export default function App() {
   };
 
   const handleRecordWrongVerdict = (caseId: number, attempt: string, feedback: string) => {
+    notePlayActivity(caseId, playCtx.device, playCtx.build || undefined);
     setState((prev) => {
       const nextHearts = Math.max(0, prev.hearts - 1);
       const current = prev.cases[caseId] ?? createInitialCaseProgress(caseId);
@@ -1394,6 +1465,7 @@ export default function App() {
     const current = state.cases[caseId] ?? createInitialCaseProgress(caseId);
     const wrongAttempts = current.wrongAttempts ?? 0;
     const cluesUsed = current.unlockedClues.length;
+    if (!current.solved) notePlaySolved(caseId, current.questionsUsed);
 
     const rewards = calculateCaseRewards(
       caseObj,

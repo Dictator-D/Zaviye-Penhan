@@ -13,6 +13,7 @@ import { getNativeDeviceId } from '../native/androidBridges';
 import { getDetectiveRank, toPersianDigits } from '../logic/gameRules';
 import type { CaseProgress, DailyChestState, PlayerState } from '../types/game';
 import { flushCoinSpends, flushPurchaseReceipts } from './rewardsApi';
+import { reportIntegrity } from './integrity';
 
 /** Anti-cheat schema marker: saves with acv >= 1 are clamped server-side to the coin ceiling. */
 export const CLOUD_SAVE_ACV = 1;
@@ -253,7 +254,19 @@ export function saveAccountSession(session: CloudAccountSession | null): void {
 }
 
 const WEB_DEVICE_KEY = 'zavieh_penhan_device_id_v1';
-async function getDeviceId(): Promise<string> {
+/** Lock answer of the anti-tamper gate (HTTP 423, message account_locked): the server's lock text, else null. */
+export function lockMessageFrom(err: unknown): string | null {
+  const e = err as { message?: string; details?: string | null } | null;
+  if (!e || e.message !== 'account_locked') return null;
+  try {
+    const d = e.details ? (JSON.parse(e.details) as { message?: string }) : null;
+    return d?.message || 'حساب شما قفل شده است.';
+  } catch {
+    return 'حساب شما قفل شده است.';
+  }
+}
+
+export async function getDeviceId(): Promise<string> {
   const native = await getNativeDeviceId();
   if (native) return native;
   try {
@@ -322,7 +335,8 @@ export async function completeSignIn(session: Session): Promise<AccountAuthResul
   try {
     const deviceId = await getDeviceId();
     const { data: prof, error: profErr } = await sb.rpc('zp_ensure_profile', { p_device: deviceId || null });
-    if (profErr) return { ok: false, error: NETWORK_FA };
+    if (profErr) return { ok: false, error: lockMessageFrom(profErr) ?? NETWORK_FA };
+    void reportIntegrity(true);
     const { data: saveRow } = await sb
       .from('game_saves')
       .select('save_data')
@@ -416,7 +430,7 @@ export async function syncCloudProgress(
         })
         .select('coins')
         .maybeSingle();
-      if (error) return { ok: false, error: 'همگام‌سازی ابری انجام نشد؛ کمی بعد دوباره تلاش کن.' };
+      if (error) return { ok: false, error: lockMessageFrom(error) ?? 'همگام‌سازی ابری انجام نشد؛ کمی بعد دوباره تلاش کن.' };
       const serverCoins = typeof (data as { coins?: unknown } | null)?.coins === 'number'
         ? (data as { coins: number }).coins
         : snapshot.coins;

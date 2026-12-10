@@ -37,7 +37,18 @@ interface ZaviehNativePlugin {
   requestNotificationPermission(): Promise<{ requested: boolean }>;
   setNotificationsEnabled(opts: { enabled: boolean }): Promise<void>;
   getDeviceId(): Promise<{ deviceId: string }>;
+  getIntegrity(): Promise<NativeIntegrity>;
   openStore(opts: { deepLink: string; webUrl: string }): Promise<{ opened: 'myket' | 'web' | 'none' }>;
+}
+
+export interface NativeIntegrity {
+  cert?: string;
+  root?: boolean;
+  emulator?: boolean;
+  debugger?: boolean;
+  frida?: boolean;
+  hook_framework?: boolean;
+  installer?: string;
 }
 
 const ZaviehNative = registerPlugin<ZaviehNativePlugin>('ZaviehNative');
@@ -152,6 +163,16 @@ export async function getNativeDeviceId(): Promise<string> {
   }
 }
 
+/** Anti-tamper signals from the native shell (null on the web / older shells). Flag only. */
+export async function getNativeIntegrity(): Promise<NativeIntegrity | null> {
+  if (!Capacitor.isNativePlatform() || Capacitor.getPlatform() !== 'android') return null;
+  try {
+    return (await ZaviehNative.getIntegrity()) ?? null;
+  } catch {
+    return null;
+  }
+}
+
 /** Settings screen: turn the Android segment notifications on/off (no-op on the web). */
 export async function setNativeNotificationsEnabled(enabled: boolean): Promise<void> {
   if (!Capacitor.isNativePlatform() || Capacitor.getPlatform() !== 'android') return;
@@ -174,6 +195,17 @@ export async function getNativeAppVersion(): Promise<string> {
     return cfg?.versionName || '';
   } catch {
     return '';
+  }
+}
+
+/** Native versionCode (0 on the web / older shells). */
+export async function getNativeVersionCode(): Promise<number> {
+  if (!Capacitor.isNativePlatform()) return 0;
+  try {
+    const cfg = (await ZaviehNative.getConfig()) as { versionCode?: number };
+    return Number(cfg?.versionCode) || 0;
+  } catch {
+    return 0;
   }
 }
 
