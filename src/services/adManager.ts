@@ -13,6 +13,7 @@ export type AdPlacementKey =
   | 'rewarded_double_chest'
   | 'rewarded_wheel_bonus_spin'
   | 'rewarded_focus_refill'
+  | 'rewarded_skip_case'
   | 'interstitial_post_case';
 
 export interface NativeAdResult {

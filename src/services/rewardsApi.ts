@@ -36,6 +36,7 @@ import {
   type ServerWheelMode,
   type ServerWheelResult,
 } from '../logic/serverRewards';
+import { interpretSkipRpc, type SkipServerAnswer } from '../logic/caseSkip';
 
 const SPEND_QUEUE_KEY = 'zavieh_penhan_spend_queue_v1';
 const RECEIPT_QUEUE_KEY = 'zavieh_penhan_receipt_queue_v1';
@@ -418,12 +419,43 @@ export async function adQuotaAllows(placement: string): Promise<boolean> {
 }
 
 /** Records a completed rewarded ad. 'denied' = over today's server cap (do not grant). */
-export async function reportAdReward(placement: string, coins: number): Promise<'allowed' | 'denied' | 'offline'> {
+export async function reportAdReward(placement: string, coins: number, nonce: string = randomId()): Promise<'allowed' | 'denied' | 'offline'> {
   const sb = getSupabase();
   if (!sb || !(await accessToken())) return 'offline';
   try {
-    const { data, error } = await sb.rpc('zp_ad_reward', { p_placement: placement, p_nonce: randomId(), p_coins: coins });
+    const call = sb.rpc('zp_ad_reward', { p_placement: placement, p_nonce: nonce, p_coins: coins }) as unknown as Promise<{ data: unknown; error: unknown }>;
+    const { data, error } = await withFallbackTimeout(call, { data: null, error: 'timeout' });
     return interpretAdRewardRpc(data, error);
+  } catch {
+    return 'offline';
+  }
+}
+
+/** 1.3.3: today's remaining rewarded videos of one placement (null = unknown / signed out / offline). */
+export async function adRemainingToday(placement: string): Promise<number | null> {
+  const sb = getSupabase();
+  if (!sb || !(await accessToken())) return null;
+  try {
+    const call = sb.rpc('zp_ad_quota') as unknown as Promise<{ data: unknown; error: unknown }>;
+    const { data, error } = await withFallbackTimeout(call, { data: null, error: 'timeout' });
+    const d = data as { ok?: boolean; remaining?: Record<string, number>; total_remaining?: number } | null;
+    if (error || !d?.ok) return null;
+    const left = d.remaining?.[placement];
+    if (typeof left !== 'number') return null;
+    return typeof d.total_remaining === 'number' ? Math.min(left, d.total_remaining) : left;
+  } catch {
+    return null;
+  }
+}
+
+/** 1.3.3: records a case skipped with three server-counted rewarded ads (idempotent per user + case). */
+export async function skipCaseOnServer(caseId: number, nonces: string[]): Promise<SkipServerAnswer> {
+  const sb = getSupabase();
+  if (!sb || !looksOnline() || !(await accessToken())) return 'offline';
+  try {
+    const call = sb.rpc('zp_skip_case', { p_case_id: caseId, p_nonces: nonces }) as unknown as Promise<{ data: unknown; error: unknown }>;
+    const { data, error } = await withFallbackTimeout(call, { data: null, error: 'timeout' });
+    return interpretSkipRpc(data, error);
   } catch {
     return 'offline';
   }

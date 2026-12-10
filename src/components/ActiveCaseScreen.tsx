@@ -73,6 +73,13 @@ export interface CaseSolveSummary {
   clearedViaSolution: boolean;
 }
 
+/** 1.3.3: result of one tap on «رد کردن با ۳ ویدیو» (one ad per tap; the third one clears the case). */
+export type SkipCaseResult =
+  | { status: 'busy' }
+  | { status: 'progress'; watched: number }
+  | { status: 'error'; message: string; watched: number }
+  | { status: 'done'; summary: CaseSolveSummary };
+
 interface ActiveCaseScreenProps {
   caseItem: MysteryCase;
   allCases: MysteryCase[];
@@ -97,6 +104,10 @@ interface ActiveCaseScreenProps {
   onInstantSolveCase: (
     caseId: number
   ) => { ok: true; summary: CaseSolveSummary } | { ok: false; message: string };
+  /** 1.3.3: skip this case by watching 3 rewarded ads */
+  onSkipCaseWithAds?: (caseId: number) => Promise<SkipCaseResult>;
+  /** rewarded skip-ads already watched for this case (0..3, kept across app restarts) */
+  skipAdsWatched?: number;
   onShowInsufficientCoinsToast: (message: string) => void;
   onRecoverHeartsWithCoins: () => boolean;
   onRecoverHeartsWithVideo: () => void;
@@ -349,6 +360,8 @@ export const ActiveCaseScreen: React.FC<ActiveCaseScreenProps> = ({
   onRecordWrongVerdict,
   onSolveCase,
   onInstantSolveCase,
+  onSkipCaseWithAds,
+  skipAdsWatched = 0,
   onShowInsufficientCoinsToast,
   onRecoverHeartsWithCoins,
   onRecoverHeartsWithVideo,
@@ -380,6 +393,9 @@ export const ActiveCaseScreen: React.FC<ActiveCaseScreenProps> = ({
   const [cluesOpen, setCluesOpen] = useState(false);
   const [clueError, setClueError] = useState<string | null>(null);
   const [confirmInstantSolveOpen, setConfirmInstantSolveOpen] = useState(false);
+  const [skipBusy, setSkipBusy] = useState(false);
+  const [skipNote, setSkipNote] = useState<string | null>(null);
+  const skipBusyRef = useRef(false);
   const [shakeMode, setShakeMode] = useState<'none' | 'solved' | 'wrong'>('none');
   const [victorySummary, setVictorySummary] = useState<CaseSolveSummary | null>(null);
   const [showHeartModal, setShowHeartModal] = useState(false);
@@ -557,13 +573,47 @@ export const ActiveCaseScreen: React.FC<ActiveCaseScreenProps> = ({
 
   const handleRequestInstantSolve = () => {
     setClueError(null);
-    if (state.coins < instantSolveCost) {
+    // 1.3.3: a player without enough coins can still skip with 3 rewarded videos (the dialog offers both)
+    if (state.coins < instantSolveCost && !onSkipCaseWithAds) {
       soundEngine.playWrongBuzz();
       onShowInsufficientCoinsToast('سکه کافی نداری؛ از گردونه شانس یا ویدیوی جایزه‌دار سکه بگیر');
       return;
     }
     soundEngine.playClick();
     setConfirmInstantSolveOpen(true);
+  };
+
+  const handleSkipWithAds = async () => {
+    if (!onSkipCaseWithAds || skipBusyRef.current) return;
+    skipBusyRef.current = true;
+    soundEngine.playClick();
+    setSkipNote(null);
+    setSkipBusy(true);
+    let res: SkipCaseResult;
+    try {
+      res = await onSkipCaseWithAds(caseItem.id);
+    } catch {
+      res = { status: 'error', message: 'تبلیغ در دسترس نیست؛ چند لحظه بعد دوباره امتحان کن', watched: skipAdsWatched };
+    } finally {
+      skipBusyRef.current = false;
+      if (mountedRef.current) setSkipBusy(false);
+    }
+    if (!mountedRef.current) return;
+    if (res.status === 'done') {
+      setConfirmInstantSolveOpen(false);
+      setCluesOpen(false);
+      setShakeMode('solved');
+      soundEngine.playPaperRustle();
+      soundEngine.playStampThud();
+      setVictorySummary(res.summary);
+      window.setTimeout(() => setShakeMode('none'), 500);
+    } else if (res.status === 'progress') {
+      soundEngine.playCoinClink();
+      setSkipNote(`ویدیو ${toPersianDigits(res.watched)} از ۳ ثبت شد؛ ${toPersianDigits(3 - res.watched)} ویدیوی دیگه مونده.`);
+    } else if (res.status === 'error') {
+      soundEngine.playWrongBuzz();
+      setSkipNote(res.message);
+    }
   };
 
   const handleConfirmInstantSolve = () => {
@@ -1470,22 +1520,53 @@ export const ActiveCaseScreen: React.FC<ActiveCaseScreenProps> = ({
               <div className="grid grid-cols-2 gap-2.5 pt-1">
                 <button
                   type="button"
+                  disabled={skipBusy || state.coins < instantSolveCost}
                   onClick={handleConfirmInstantSolve}
-                  className="btn-3d btn-3d-amber h-[48px] px-3 rounded-[15px] text-xs font-black cursor-pointer"
+                  className="btn-3d btn-3d-amber h-[48px] px-3 rounded-[15px] text-xs font-black cursor-pointer disabled:opacity-60"
                 >
-                  بله، کشف کن
+                  {state.coins < instantSolveCost ? 'سکه کافی نیست' : 'بله، کشف کن'}
                 </button>
                 <button
                   type="button"
+                  disabled={skipBusy}
                   onClick={() => {
                     soundEngine.playClick();
                     setConfirmInstantSolveOpen(false);
+                    setSkipNote(null);
                   }}
-                  className="btn-3d btn-3d-navy h-[48px] px-3 rounded-[15px] text-xs font-extrabold cursor-pointer"
+                  className="btn-3d btn-3d-navy h-[48px] px-3 rounded-[15px] text-xs font-extrabold cursor-pointer disabled:opacity-60"
                 >
                   انصراف
                 </button>
               </div>
+
+              {onSkipCaseWithAds && (
+                <div className="space-y-2 pt-0.5">
+                  <button
+                    type="button"
+                    data-testid="skip-case-with-ads"
+                    disabled={skipBusy}
+                    onClick={() => void handleSkipWithAds()}
+                    className="btn-3d btn-3d-mint w-full h-[48px] px-3 rounded-[15px] text-xs font-black flex items-center justify-center gap-2 cursor-pointer disabled:opacity-60"
+                  >
+                    <ClapperboardIcon size={20} />
+                    <span>{skipBusy ? 'در حال پخش ویدیو…' : 'رد کردن مرحله با دیدن ۳ ویدیو'}</span>
+                  </button>
+                  <div className="flex items-center justify-center gap-1.5" aria-label={`${toPersianDigits(skipAdsWatched)} از ۳ ویدیو دیده شده`}>
+                    {[0, 1, 2].map((i) => (
+                      <span
+                        key={i}
+                        className={`w-7 h-1.5 rounded-full transition-colors ${i < skipAdsWatched ? 'bg-[#14B8A6]' : 'bg-[#263450]'}`}
+                      />
+                    ))}
+                  </div>
+                  {skipNote && (
+                    <p role="status" data-testid="skip-case-note" className="text-[11px] font-bold text-[#94A3B8] leading-[1.7] break-words">
+                      {skipNote}
+                    </p>
+                  )}
+                </div>
+              )}
             </motion.div>
           </div>
         )}

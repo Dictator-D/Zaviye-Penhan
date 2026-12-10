@@ -75,6 +75,8 @@ import {
   confirmPurchaseReceipt,
   flushPurchaseReceipts,
   setPurchaseCreditHandler,
+  adRemainingToday,
+  skipCaseOnServer,
   recordCoinSpend,
   redeemGiftCode,
   reportAdReward,
@@ -87,6 +89,7 @@ import { SERVER_CHEST_ALREADY_CLAIMED_FA, SERVER_WHEEL_REFUSAL_FA } from './logi
 import {
   AD_DAILY_LIMIT_TOAST_FA,
   adRewardGrantDecision,
+  randomId,
   adoptServerClamp,
   classifyRedeemCode,
   isSafeTelegramUrl,
@@ -141,6 +144,28 @@ import { getSupabase, setClientContext } from './services/supabaseClient';
 import { notePlayActivity, notePlaySolved } from './services/playSession';
 import { getNativeVersionCode } from './native/androidBridges';
 import { ProfileEditModal } from './components/ProfileEditModal';
+import {
+  SKIP_ADS_REQUIRED,
+  SKIP_AD_PLACEMENT,
+  SKIP_FA,
+  addWatched,
+  clearCase,
+  markServerCounted,
+  parseSkipBook,
+  skipDecision,
+  watchedFor,
+  type SkipBook,
+} from './logic/caseSkip';
+import type { SkipCaseResult } from './components/ActiveCaseScreen';
+
+const SKIP_BOOK_KEY = 'zavieh_penhan_skip_ads_v1';
+function safeLocalGet(key: string): string | null {
+  try {
+    return window.localStorage.getItem(key);
+  } catch {
+    return null;
+  }
+}
 import { pullProfile, syncProfile } from './services/profileStore';
 import { getDeviceId } from './services/cloudAccount';
 import { reportIntegrity } from './services/integrity';
@@ -1545,22 +1570,28 @@ export default function App() {
     };
   };
 
-  const handleInstantSolveCase = (
-    caseId: number
+  /**
+   * Clears a case «via solution» (1 star, 25 xp, 0 coins) for `cost` coins, computed from `s` (the latest state).
+   * Used by the coin instant-solve (cost = tier price) and, since 1.3.3, by the 3-rewarded-ads skip (cost 0).
+   */
+  const clearCaseViaSolution = (
+    caseId: number,
+    costOverride: number | null,
+    s: PlayerState
   ): { ok: true; summary: CaseSolveSummary } | { ok: false; message: string } => {
     const caseObj = allCases.find((c) => c.id === caseId) ?? allCases[0];
     const tier = caseObj.tier ?? getAssignedDifficultyTier(caseObj.id);
-    const cost = getInstantSolveCost(tier);
+    const cost = costOverride ?? getInstantSolveCost(tier);
 
     // Strictly Coins ONLY — never consumes Free Clue Vouchers
-    if (state.coins < cost) {
+    if (s.coins < cost) {
       return {
         ok: false,
         message: 'سکه کافی نداری؛ از گردونه شانس یا ویدیوی جایزه‌دار سکه بگیر',
       };
     }
 
-    const current = state.cases[caseId] ?? createInitialCaseProgress(caseId);
+    const current = s.cases[caseId] ?? createInitialCaseProgress(caseId);
     const wrongAttempts = current.wrongAttempts ?? 0;
     const cluesUsed = current.unlockedClues.length;
 
@@ -1575,7 +1606,7 @@ export default function App() {
     );
 
     const updatedCases = {
-      ...state.cases,
+      ...s.cases,
       [caseId]: {
         ...current,
         solved: true,
@@ -1585,7 +1616,7 @@ export default function App() {
         clearedViaSolution: true,
       },
     };
-    const nextXp = state.xp + rewards.xp;
+    const nextXp = s.xp + rewards.xp;
     const nextUnlockedId = getNextUnlockedCaseId(
       caseId,
       {
@@ -1595,7 +1626,7 @@ export default function App() {
       allCases
     );
 
-    noteSpend(cost, 'solve');
+    if (cost > 0) noteSpend(cost, 'solve');
     setState((prev) => ({
       ...prev,
       coins: Math.max(0, prev.coins - cost) + rewards.coins,
@@ -1623,6 +1654,70 @@ export default function App() {
         clearedViaSolution: true,
       },
     };
+  };
+
+  const handleInstantSolveCase = (caseId: number) => clearCaseViaSolution(caseId, null, state);
+
+  /* 1.3.3: skip a case by watching 3 rewarded ads (server-counted when signed in; see logic/caseSkip.ts) */
+  const latestStateRef = useRef(state);
+  latestStateRef.current = state;
+  const skipBookRef = useRef<SkipBook>(parseSkipBook(safeLocalGet(SKIP_BOOK_KEY)));
+  const [skipBook, setSkipBookState] = useState<SkipBook>(skipBookRef.current);
+  const writeSkipBook = (b: SkipBook) => {
+    skipBookRef.current = b;
+    setSkipBookState(b);
+    try {
+      window.localStorage.setItem(SKIP_BOOK_KEY, JSON.stringify(b));
+    } catch {
+      // storage full: keep it for this session
+    }
+  };
+  const skipBusyRef = useRef(false);
+  const handleSkipCaseWithAds = async (caseId: number): Promise<SkipCaseResult> => {
+    if (skipBusyRef.current) return { status: 'busy' };
+    skipBusyRef.current = true;
+    try {
+      const signedIn = Boolean(accountSession);
+      let ads = watchedFor(skipBookRef.current, caseId);
+      if (ads.length < SKIP_ADS_REQUIRED) {
+        if (signedIn) {
+          const left = await adRemainingToday(SKIP_AD_PLACEMENT);
+          if (left === 0) return { status: 'error', message: SKIP_FA.limit, watched: ads.length };
+        }
+        const nonce = `sk${randomId()}`;
+        const outcome = await requestRewardedAd(SKIP_AD_PLACEMENT, { simulateFailure: simulateAdFailure });
+        if (outcome.action !== 'completed_native') {
+          return { status: 'error', message: outcome.errorMessage ?? SKIP_FA.adFailed, watched: ads.length };
+        }
+        // stored before the report: a watched video is never lost to a crash or a dropped connection
+        writeSkipBook(addWatched(skipBookRef.current, caseId, { n: nonce, s: 0 }));
+        if (signedIn) {
+          const report = await reportAdReward(SKIP_AD_PLACEMENT, 0, nonce).catch(() => 'offline' as const);
+          if (report === 'denied') {
+            writeSkipBook(markServerCounted(skipBookRef.current, caseId, nonce, false));
+            return { status: 'error', message: SKIP_FA.limit, watched: watchedFor(skipBookRef.current, caseId).length };
+          }
+          if (report === 'allowed') writeSkipBook(markServerCounted(skipBookRef.current, caseId, nonce, true));
+        }
+        ads = watchedFor(skipBookRef.current, caseId);
+        if (ads.length < SKIP_ADS_REQUIRED) return { status: 'progress', watched: ads.length };
+      }
+      if (skipDecision(ads, signedIn) === 'server') {
+        const answer = await skipCaseOnServer(caseId, ads.map((a) => a.n));
+        if (answer === 'refused') {
+          writeSkipBook(clearCase(skipBookRef.current, caseId));
+          return { status: 'error', message: SKIP_FA.refused, watched: 0 };
+        }
+      }
+      const res = clearCaseViaSolution(caseId, 0, latestStateRef.current);
+      if (!res.ok) return { status: 'error', message: res.message, watched: ads.length };
+      writeSkipBook(clearCase(skipBookRef.current, caseId));
+      return { status: 'done', summary: res.summary };
+    } catch {
+      return { status: 'error', message: SKIP_FA.adFailed, watched: watchedFor(skipBookRef.current, caseId).length };
+    } finally {
+      skipBusyRef.current = false;
+    }
   };
 
   const handleReplayCase = (caseId: number) => {
@@ -1791,6 +1886,8 @@ export default function App() {
                 onRecordWrongVerdict={handleRecordWrongVerdict}
                 onSolveCase={handleSolveCase}
                 onInstantSolveCase={handleInstantSolveCase}
+                onSkipCaseWithAds={handleSkipCaseWithAds}
+                skipAdsWatched={watchedFor(skipBook, openCaseItem.id).length}
                 onShowInsufficientCoinsToast={(msg) =>
                   showToastMessage(msg, {
                     label: 'فروشگاه',

@@ -1,4 +1,5 @@
 import { buildAiEndpoint } from '../config/cloudConfig';
+import { getClientDeviceId } from './supabaseClient';
 import {
   evaluateQuestionOffline,
   evaluateVerdictOffline,
@@ -127,7 +128,7 @@ export async function askInterrogator(
   mode: AiMode,
   options: { clientMsgId?: string; fetcher?: FetchLike; signal?: AbortSignal } = {}
 ): Promise<InterrogationResponse> {
-  if (mode === 'offline') {
+  if (mode === 'offline' || caseItem.aiInterrogation === false) {
     await new Promise((r) => setTimeout(r, 260));
     return evaluateQuestionOffline(caseItem, question);
   }
@@ -142,6 +143,8 @@ export async function askInterrogator(
         difficulty: assignedTier,
         clientMsgId: options.clientMsgId,
         caseContext: caseContextFor(caseItem, assignedTier),
+        // 1.3.3: hashed install id → server-side per device + case daily question allowance (cost control)
+        ...(getClientDeviceId() ? { device: getClientDeviceId() } : {}),
       },
       budgetMs: INTERROGATE_BUDGET_MS,
       fetcher: options.fetcher,

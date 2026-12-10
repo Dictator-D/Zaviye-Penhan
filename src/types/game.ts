@@ -63,6 +63,11 @@ export interface MysteryCase {
   hints?: CaseHintTier[];
   /** Optional (manifest v3+): people / suspects shown in «پرونده در یک نگاه» */
   people?: string[];
+  /**
+   * 1.3.3: false = not designed for AI yes/no questions (answered by the offline rules only).
+   * Absent/true = the server judges questions strictly from this case's hidden truth («حقیقت قطعی»).
+   */
+  aiInterrogation?: boolean;
 }
 
 export type PlayerSegmentId = 'completed' | 'active_midway' | 'inactive_midway';
