@@ -21,6 +21,7 @@ import {
 import { type AppVersionConfig, DEFAULT_APP_CONFIG, normaliseAppConfig } from '../../src/logic/forceUpdate';
 import {
   BOT_TEXT,
+  MYKET_PACKAGE_NAME,
   MYKET_SKU_COINS,
   type MyketPurchaseData,
   botReplyFor,
@@ -37,6 +38,17 @@ import {
   validChannelUsername,
   verifyMyketSignature,
 } from './rewards';
+import { handlePanel } from './admin';
+import {
+  type SecRow,
+  lockAnswerFromRpc,
+  myketApiDecision,
+  myketApiMode,
+  postSecRows,
+  secRow,
+  verifyWithMyketApi,
+} from './security';
+import { type AlertItem, alertEmail, sendResend } from './alerts';
 
 interface RateLimiter {
   limit(opts: { key: string }): Promise<{ success: boolean }>;
@@ -58,6 +70,17 @@ export interface Env {
   TELEGRAM_BOT_TOKEN?: string;
   AI_LIMITER?: RateLimiter;
   AUTH_LIMITER?: RateLimiter;
+  /** Supabase secret key (sb_secret_…): admin panel gateway + server error log only. */
+  SUPABASE_SECRET_KEY?: string;
+  /** Optional HMAC secret for admin panel sessions (default: derived from TOKEN_SECRET). */
+  ADMIN_SESSION_SECRET?: string;
+  ADMIN_LIMITER?: RateLimiter;
+  /** Myket developer API access token (server-to-server purchase check). Unset = adapter off. */
+  MYKET_ACCESS_TOKEN?: string;
+  /** off | shadow (log mismatches only) | enforce (a purchase Myket does not confirm is not credited). Default off. */
+  MYKET_API_MODE?: string;
+  /** Resend API key (free tier) for admin alert e-mails; unset = no e-mail. */
+  RESEND_API_KEY?: string;
 }
 
 /**
@@ -82,7 +105,7 @@ const MODEL_THINKING: Record<string, Record<string, unknown> | undefined> = {
   'gemini-3-flash-preview': { thinkingLevel: 'minimal' },
 };
 const SUPABASE_URL = 'https://upfacxrhhpjevcreuwft.supabase.co';
-const API_REVISION = '2026-12-09-iap';
+const API_REVISION = '2026-12-10-myket-enforce';
 
 const PBKDF2_ITERATIONS = 100_000; // Workers WebCrypto maximum
 const TOKEN_TTL_SEC = 60 * 60 * 24 * 180; // 180 days
@@ -101,7 +124,7 @@ const BUILT_IN_CASES: CaseLike[] = [...MYSTERY_CASES, ...SEASON_TWO_SAMPLE_CASES
 const CORS_HEADERS: Record<string, string> = {
   'Access-Control-Allow-Origin': '*',
   'Access-Control-Allow-Methods': 'GET, POST, PUT, OPTIONS',
-  'Access-Control-Allow-Headers': 'Content-Type, Authorization, X-Admin-Token, If-None-Match, X-Client-Msg-Id, X-ZP-Ts, X-ZP-Nonce, Idempotency-Key',
+  'Access-Control-Allow-Headers': 'Content-Type, Authorization, X-Admin-Token, X-ZP-Admin-Session, If-None-Match, X-Client-Msg-Id, X-ZP-Ts, X-ZP-Nonce, Idempotency-Key, X-ZP-Build, X-ZP-Device',
   'Access-Control-Expose-Headers': 'ETag, X-Request-Id, X-Idempotent-Replay',
   'Access-Control-Max-Age': '86400',
 };
@@ -708,6 +731,31 @@ async function handleContentGet(req: Request, env: Env): Promise<Response> {
   });
 }
 
+/**
+ * Outside-game ping for the SHIPPED APKs: their background worker (ZaviehNotificationWorker, every ~12 h, only for
+ * players who finished every case) notifies when this endpoint's `version` grows, with the text
+ * «{announcementLabel} منتظر کارآگاه است. بیا حلش کن.». Each admin ping adds 1 to the reported version (monotonic,
+ * never touches the real manifest) and lends its label for 7 days. count = 0 → unchanged behaviour.
+ */
+const PING_KEY = 'notify:ping';
+const PING_LABEL_DAYS = 7;
+type Ping = { count: number; label: string; at: string };
+async function loadPing(env: Env): Promise<Ping | null> {
+  try {
+    const raw = await env.CONTENT.get(PING_KEY, { cacheTtl: KV_CACHE_TTL });
+    const p = raw ? (JSON.parse(raw) as Ping) : null;
+    return p && Number.isInteger(p.count) && p.count > 0 ? p : null;
+  } catch {
+    return null;
+  }
+}
+async function savePing(env: Env, label: string): Promise<{ count: number; at: string }> {
+  const cur = await loadPing(env);
+  const next: Ping = { count: (cur?.count ?? 0) + 1, label: label.slice(0, 60), at: new Date().toISOString() };
+  await env.CONTENT.put(PING_KEY, JSON.stringify(next));
+  return { count: next.count, at: next.at };
+}
+
 async function handleContentVersion(req: Request, env: Env): Promise<Response> {
   const m = await loadManifest(env);
   let announcementLabel: string | null = null;
@@ -719,9 +767,13 @@ async function handleContentVersion(req: Request, env: Env): Promise<Response> {
   } catch {
     // ignore
   }
-  const etag = `"ver-${m.etag.slice(1, -1)}"`;
+  const ping = await loadPing(env);
+  const pingFresh = ping && Date.now() - Date.parse(ping.at) < PING_LABEL_DAYS * 86_400_000;
+  const version = m.version + (ping?.count ?? 0);
+  if (pingFresh) announcementLabel = ping!.label;
+  const etag = `"ver-${m.etag.slice(1, -1)}${ping ? `-p${ping.count}` : ''}"`;
   if (etagMatches(req.headers.get('If-None-Match'), etag)) return notModified(etag, 'public, max-age=300');
-  return json({ version: m.version, announcementLabel, etag: m.etag, stageCount }, 200, {
+  return json({ version, announcementLabel, etag: m.etag, stageCount }, 200, {
     'Cache-Control': 'public, max-age=300',
     ETag: etag,
   });
@@ -1157,6 +1209,31 @@ async function verifiedUserId(env: Env, jwt: string): Promise<string | null> {
   }
 }
 
+/** Security event (best effort, after the response). */
+function secLog(env: Env, ctx: ExecutionContext, row: SecRow | null): void {
+  if (!row) return;
+  ctx.waitUntil(postSecRows(SUPABASE_URL, env.SUPABASE_SECRET_KEY, env.ADMIN_TOKEN, [row]));
+}
+
+/** service_role RPC (Worker secret key) for zp_srv_* functions that are not exposed to anon. */
+async function supabaseServiceRpc(env: Env, fn: string, args: Record<string, unknown>, timeoutMs = 5000): Promise<Response> {
+  if (!env.SUPABASE_SECRET_KEY) return new Response('{}', { status: 503 });
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), timeoutMs);
+  try {
+    return await fetch(`${SUPABASE_URL}/rest/v1/rpc/${fn}`, {
+      method: 'POST',
+      headers: { apikey: env.SUPABASE_SECRET_KEY, 'Content-Type': 'application/json' },
+      body: JSON.stringify(args),
+      signal: controller.signal,
+    });
+  } catch {
+    return new Response('{}', { status: 503 });
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
 type Guard = { ok: true; jwt: string; sub: string } | { ok: false; res: Response };
 
 /** JWT present + fresh timestamp + unused nonce + per-IP and per-user limits. */
@@ -1164,22 +1241,33 @@ async function guardPlayerRequest(req: Request, env: Env, ctx: ExecutionContext,
   const jwt = bearer(req);
   if (!jwt) return { ok: false, res: json({ ok: false, error: 'not_authenticated' }, 401) };
   const sub = jwtSub(jwt);
+  const route = new URL(req.url).pathname;
   if (!(await allow(env.AUTH_LIMITER, `rw:ip:${clientIp(req)}`)) || !(await allow(env.AUTH_LIMITER, `rw:u:${scope}:${sub}`))) {
+    secLog(env, ctx, secRow(req, 'rate_limited', route, jwt, { scope }));
     return { ok: false, res: json({ ok: false, error: 'rate_limited' }, 429) };
   }
   const now = Date.now();
   const fresh = checkFreshHeaders(req.headers.get('X-ZP-Ts'), req.headers.get('X-ZP-Nonce'), now);
-  if (!fresh.ok) return { ok: false, res: json({ ok: false, error: fresh.error }, 400) };
+  if (!fresh.ok) {
+    const ts = Number(req.headers.get('X-ZP-Ts') ?? '');
+    secLog(env, ctx, secRow(req, fresh.error === 'bad_nonce' ? 'bad_nonce' : 'stale_request', route, jwt,
+      { skewSec: Number.isFinite(ts) ? Math.round((ts - now) / 1000) : null }));
+    return { ok: false, res: json({ ok: false, error: fresh.error }, 400) };
+  }
   try {
     const r = await env.DB.prepare('INSERT OR IGNORE INTO req_nonces (k, created_at) VALUES (?, ?)')
       .bind(`${sub}:${fresh.nonce}`, now)
       .run();
-    if (!r.meta.changes) return { ok: false, res: json({ ok: false, error: 'replayed_request' }, 409) };
+    if (!r.meta.changes) {
+      secLog(env, ctx, secRow(req, 'replayed_request', route, jwt));
+      return { ok: false, res: json({ ok: false, error: 'replayed_request' }, 409) };
+    }
     if (Math.random() < 0.05) {
       ctx.waitUntil(env.DB.prepare('DELETE FROM req_nonces WHERE created_at < ?').bind(now - NONCE_TTL_MS).run().then(() => undefined, () => undefined));
     }
   } catch {
     // D1 hiccup: fall through (SQL functions are idempotent anyway)
+    secLog(env, ctx, secRow(req, 'nonce_store_down', route, jwt));
   }
   return { ok: true, jwt, sub };
 }
@@ -1213,6 +1301,8 @@ async function handleRedeem(req: Request, env: Env, ctx: ExecutionContext): Prom
   const code = normaliseGiftCode(typeof body?.code === 'string' ? body.code : '');
   if (code.length < 6 || code.length > 32) return json({ ok: false, error: 'invalid_code' });
   const res = await supabaseUserRpc(env, g.jwt, 'zp_redeem_gift_code', { p_code: code });
+  const locked = await lockAnswerFromRpc(res);
+  if (locked) return json(locked.body, locked.status);
   if (res.status === 401) return json({ ok: false, error: 'not_authenticated' }, 401);
   const data = await rpcJson(res);
   if (!data) return json({ ok: false, error: 'unavailable' }, 503);
@@ -1244,6 +1334,8 @@ async function handleTelegramStart(req: Request, env: Env, ctx: ExecutionContext
   if (!g.ok) return g.res;
   if (!env.TELEGRAM_BOT_TOKEN) return json({ ok: false, error: 'disabled' });
   const res = await supabaseUserRpc(env, g.jwt, 'zp_telegram_link_start', {});
+  const locked = await lockAnswerFromRpc(res);
+  if (locked) return json(locked.body, locked.status);
   if (res.status === 401) return json({ ok: false, error: 'not_authenticated' }, 401);
   const data = await rpcJson(res);
   if (!data) return json({ ok: false, error: 'unavailable' }, 503);
@@ -1423,6 +1515,7 @@ async function handlePurchaseVerify(req: Request, env: Env, ctx: ExecutionContex
   const b = await readJson<{ sku?: string; originalJson?: string; signature?: string }>(req, 16 * 1024);
   const sku = typeof b?.sku === 'string' ? b.sku : '';
   if (!b || !MYKET_SKU_COINS[sku] || typeof b.originalJson !== 'string' || typeof b.signature !== 'string') {
+    secLog(env, ctx, secRow(req, 'payload_tamper', '/api/purchases/verify', g.jwt, { sku: sku.slice(0, 40) }));
     return json({ ok: false, error: 'bad_request', final: true }, 400);
   }
   if (!env.MYKET_RSA_PUBLIC_KEY) return json({ ok: false, error: 'unavailable' }, 503);
@@ -1436,7 +1529,34 @@ async function handlePurchaseVerify(req: Request, env: Env, ctx: ExecutionContex
   const checked = await checkMyketReceipt(env, sku, b.originalJson, b.signature);
   if (!checked.ok) {
     if (FORGED_RECEIPT_ERRORS.has(checked.error)) await flagForgedReceipt(env, userId, sku, checked.error, b.originalJson, b.signature);
+    else secLog(env, ctx, secRow(req, 'purchase_rejected', '/api/purchases/verify', g.jwt, { sku, error: checked.error }, userId));
     return json({ ok: false, error: checked.error, final: true }, 400);
+  }
+  // Server-to-server check with Myket (MYKET_API_MODE + MYKET_ACCESS_TOKEN). Balanced enforce: a purchase is refused
+  // ONLY when Myket definitively says it is not a real purchase; Myket down / slow / 5xx / 429 / 401-403 fails open
+  // (the RSA-verified receipt is credited as before). Replay protection stays in zp_srv_record_purchase (token_used).
+  const apiMode = myketApiMode(env.MYKET_API_MODE, env.MYKET_ACCESS_TOKEN);
+  if (apiMode !== 'off') {
+    const api = await verifyWithMyketApi(MYKET_PACKAGE_NAME, sku, checked.data.purchaseToken, env.MYKET_ACCESS_TOKEN!);
+    if (api.state === 'not_purchased') {
+      secLog(env, ctx, secRow(req, 'myket_api_rejected', '/api/purchases/verify', g.jwt, { sku, detail: api.detail, mode: apiMode }, userId));
+      if (myketApiDecision(apiMode, api) === 'refuse') {
+        await flagForgedReceipt(env, userId, sku, 'myket_api', b.originalJson, b.signature);
+        return json({ ok: false, error: 'not_purchased', final: true }, 400);
+      }
+    } else if (api.state === 'unknown' || api.state === 'auth_error') {
+      // not the player's fault: logged without a user score (user id only in the detail), purchase continues
+      const row = secRow(req, 'myket_api_unverified', '/api/purchases/verify', g.jwt, { sku, detail: api.detail, mode: apiMode, user: userId, failOpen: true });
+      if (row) row.userId = null;
+      secLog(env, ctx, row);
+      if (api.state === 'auth_error') {
+        ctx.waitUntil(
+          supabaseServiceRpc(env, 'zp_srv_myket_alert', { p_token: env.ADMIN_TOKEN, p_detail: api.detail, p_user: userId })
+            .then(() => undefined)
+            .catch(() => undefined)
+        );
+      }
+    }
   }
   const r = await rpcJson(
     await supabaseRpc(env, 'zp_srv_record_purchase', {
@@ -1452,6 +1572,16 @@ async function handlePurchaseVerify(req: Request, env: Env, ctx: ExecutionContex
   if (!r.ok && FORGED_RECEIPT_ERRORS.has(String(r.error))) {
     await flagForgedReceipt(env, userId, sku, String(r.error), b.originalJson, b.signature);
   }
+  if (r.ok) {
+    // real money is always recorded; a locked account gets its coins only after an unlock (the app retries)
+    const gate = await rpcJson(await supabaseServiceRpc(env, 'zp_srv_user_gate', { p_token: env.ADMIN_TOKEN, p_user: userId }));
+    if (gate && gate.locked === true) {
+      secLog(env, ctx, secRow(req, 'purchase_while_locked', '/api/purchases/verify', g.jwt, { sku }, userId));
+      return gate.mode === 'network'
+        ? json({ ok: false, error: 'unavailable' }, 503)
+        : json({ ok: false, error: 'account_locked', lock: { level: gate.level, message: gate.message } }, 423);
+    }
+  }
   return json(r.ok ? r : { ...r, final: true }, r.ok ? 200 : 409);
 }
 
@@ -1460,7 +1590,7 @@ async function handlePurchaseVerify(req: Request, env: Env, ctx: ExecutionContex
  * for players who are not signed in (no ledger write). Lets the app refuse a fake "purchase"
  * (Lucky Patcher style billing emulation) before it credits anything. Per-IP rate limited.
  */
-async function handlePurchaseCheck(req: Request, env: Env): Promise<Response> {
+async function handlePurchaseCheck(req: Request, env: Env, ctx: ExecutionContext): Promise<Response> {
   if (!(await allow(env.AUTH_LIMITER, `pc:ip:${clientIp(req)}`))) return json({ ok: false, error: 'rate_limited' }, 429);
   const b = await readJson<{ sku?: string; originalJson?: string; signature?: string }>(req, 16 * 1024);
   const sku = typeof b?.sku === 'string' ? b.sku : '';
@@ -1469,7 +1599,10 @@ async function handlePurchaseCheck(req: Request, env: Env): Promise<Response> {
   }
   if (!env.MYKET_RSA_PUBLIC_KEY) return json({ ok: false, error: 'unavailable' }, 503);
   const checked = await checkMyketReceipt(env, sku, b.originalJson, b.signature);
-  if (!checked.ok) return json({ ok: true, valid: false, error: checked.error, final: true }, 200);
+  if (!checked.ok) {
+    secLog(env, ctx, secRow(req, 'check_invalid_receipt', '/api/purchases/check', null, { sku, error: checked.error }));
+    return json({ ok: true, valid: false, error: checked.error, final: true }, 200);
+  }
   // already credited to an account? (public table read is not possible for anon: ask SQL)
   let used: Record<string, unknown> | null = null;
   try {
@@ -1484,12 +1617,14 @@ async function handlePurchaseCheck(req: Request, env: Env): Promise<Response> {
 /* ----------------------------------------------------------------------------
  * Router
  * -------------------------------------------------------------------------- */
-export default {
+const router = {
   async fetch(req: Request, env: Env, ctx: ExecutionContext): Promise<Response> {
     if (req.method === 'OPTIONS') return new Response(null, { status: 204, headers: CORS_HEADERS });
     const { pathname } = new URL(req.url);
 
     try {
+      if (pathname.startsWith('/api/panel/')) return handlePanel(req, env, panelDeps(req, env, ctx));
+
       if (pathname === '/' || pathname === '/health') {
         return json(
           {
@@ -1535,7 +1670,7 @@ export default {
       if (pathname === '/api/rewards/telegram/claim' && req.method === 'POST') return handleTelegramClaim(req, env, ctx);
       if (pathname === '/api/telegram/webhook' && req.method === 'POST') return handleTelegramWebhook(req, env);
       if (pathname === '/api/purchases/verify' && req.method === 'POST') return handlePurchaseVerify(req, env, ctx);
-      if (pathname === '/api/purchases/check' && req.method === 'POST') return handlePurchaseCheck(req, env);
+      if (pathname === '/api/purchases/check' && req.method === 'POST') return handlePurchaseCheck(req, env, ctx);
       if (pathname === '/api/admin/telegram/setup' && req.method === 'POST') return handleTelegramSetup(req, env);
       if (pathname === '/api/admin/gift-codes' && req.method === 'POST') return handleAdminGiftCode(req, env);
 
@@ -1547,7 +1682,109 @@ export default {
       return json({ error: 'not found' }, 404);
     } catch (err) {
       console.error(err);
+      crashDetail.set(req, String((err as Error)?.message ?? err).slice(0, 200));
       return json({ error: 'internal error' }, 500);
     }
+  },
+};
+
+/* ----------------------------------------------------------------------------
+ * Admin panel wiring (worker/src/admin.ts) + server error log (zp_private.error_log)
+ * -------------------------------------------------------------------------- */
+const crashDetail = new WeakMap<Request, string>();
+
+function panelDeps(req: Request, env: Env, ctx: ExecutionContext) {
+  return {
+    supabaseUrl: SUPABASE_URL,
+    verifiedUserId: (jwt: string) => verifiedUserId(env, jwt),
+    cors: CORS_HEADERS,
+    notifyPing: (label: string) => savePing(env, label),
+    notifyPingGet: () => loadPing(env),
+    // in-process call of an existing X-Admin-Token route; the token never leaves the Worker
+    forward: (method: 'GET' | 'PUT' | 'POST', path: string, body?: unknown) =>
+      router.fetch(
+        new Request(new URL(path, req.url).toString(), {
+          method,
+          headers: { 'X-Admin-Token': env.ADMIN_TOKEN, 'Content-Type': 'application/json', 'cf-connecting-ip': clientIp(req) },
+          body: body === undefined ? undefined : JSON.stringify(body),
+        }),
+        env,
+        ctx
+      ),
+  };
+}
+
+const LOG_4XX = ['/api/rewards/', '/api/purchases/', '/api/cloud/', '/api/auth/', '/api/panel/'];
+function shouldLog(req: Request, status: number, pathname: string): boolean {
+  if (req.method === 'OPTIONS' || !pathname.startsWith('/api/') || status < 400) return false;
+  if (status >= 500 || status === 429) return true;
+  return LOG_4XX.some((p) => pathname.startsWith(p));
+}
+/** player reward/purchase calls that answer 200 {ok:false,error} (invalid code, restricted …) */
+const LOG_SOFT = ['/api/rewards/redeem', '/api/rewards/telegram/start', '/api/rewards/telegram/claim', '/api/purchases/verify', '/api/purchases/check'];
+function shouldLogSoft(req: Request, status: number, pathname: string): boolean {
+  return req.method === 'POST' && status < 400 && LOG_SOFT.includes(pathname);
+}
+
+async function logServerError(req: Request, res: Response, env: Env, pathname: string): Promise<void> {
+  if (!env.SUPABASE_SECRET_KEY || !env.ADMIN_TOKEN) return;
+  let code: string | null = null;
+  try {
+    const t = await res.text();
+    const j = t.length < 4096 ? (JSON.parse(t) as { error?: unknown; ok?: unknown }) : null;
+    if (j && typeof j.error === 'string') code = j.error.slice(0, 60);
+    if (res.status < 400 && !(j && j.ok === false && code)) return; // soft success: nothing to log
+  } catch {
+    if (res.status < 400) return;
+  }
+  const jwt = bearer(req);
+  const sub = jwt ? jwtSub(jwt) : '';
+  const ip = clientIp(req);
+  const ipHash = ip && ip !== 'unknown' ? (await sha256Hex(`zp-ip:${env.ADMIN_TOKEN.slice(0, 12)}:${ip}`)).slice(0, 12) : null;
+  const detail: Record<string, unknown> = { m: req.method };
+  const crash = crashDetail.get(req);
+  if (crash) detail.err = crash;
+  const row = {
+    source: 'worker',
+    route: pathname.slice(0, 80),
+    status: res.status,
+    code,
+    userId: /^[0-9a-f-]{36}$/i.test(sub) ? sub : null,
+    ipHash,
+    detail,
+  };
+  await fetch(`${SUPABASE_URL}/rest/v1/rpc/zp_srv_log`, {
+    method: 'POST',
+    headers: { apikey: env.SUPABASE_SECRET_KEY, 'Content-Type': 'application/json' },
+    body: JSON.stringify({ p_token: env.ADMIN_TOKEN, p_rows: [row] }),
+  }).catch(() => undefined);
+}
+
+/** Cron (every 5 min): e-mail the batch SQL decided is due (digest ≤ every 15 min, urgent ones sooner, daily cap). */
+async function sendAlertEmails(env: Env): Promise<void> {
+  if (!env.SUPABASE_SECRET_KEY || !env.ADMIN_TOKEN || !env.RESEND_API_KEY) return;
+  const r = await rpcJson(await supabaseServiceRpc(env, 'zp_srv_alerts_email', { p_token: env.ADMIN_TOKEN }));
+  const items = (r?.items as AlertItem[] | undefined) ?? [];
+  if (!r || r.send !== true || items.length === 0 || typeof r.to !== 'string') return;
+  const mail = alertEmail(items, r.mode === 'urgent' ? 'urgent' : 'digest', typeof r.unreadTotal === 'number' ? r.unreadTotal : undefined);
+  const sent = await sendResend(env.RESEND_API_KEY, r.to, mail);
+  await supabaseServiceRpc(env, 'zp_srv_alerts_mark', {
+    p_token: env.ADMIN_TOKEN, p_ids: items.map((i) => i.id), p_status: sent.ok ? 'sent:email' : `failed:email:${sent.status}`,
+  });
+}
+
+export default {
+  async scheduled(_event: unknown, env: Env, ctx: ExecutionContext): Promise<void> {
+    ctx.waitUntil(sendAlertEmails(env).catch(() => undefined));
+  },
+  async fetch(req: Request, env: Env, ctx: ExecutionContext): Promise<Response> {
+    const res = await router.fetch(req, env, ctx);
+    try {
+      const { pathname } = new URL(req.url);
+      if (shouldLog(req, res.status, pathname) || shouldLogSoft(req, res.status, pathname)) ctx.waitUntil(logServerError(req, res.clone(), env, pathname).catch(() => undefined));
+    } catch {
+      /* logging never breaks a response */
+    }
+    return res;
   },
 };
