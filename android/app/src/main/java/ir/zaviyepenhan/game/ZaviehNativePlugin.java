@@ -89,6 +89,41 @@ public class ZaviehNativePlugin extends Plugin {
         call.resolve(ret);
     }
 
+    /** Anti-tamper signals (flag only, sent to zp_report_integrity by src/services/integrity.ts). Runs off the UI thread. */
+    @PluginMethod
+    public void getIntegrity(final PluginCall call) {
+        new Thread(() -> {
+            JSObject ret = new JSObject();
+            try {
+                boolean[] h = IntegrityCheck.hooks();
+                ret.put("cert", IntegrityCheck.signingCertSha256(getContext()));
+                ret.put("root", IntegrityCheck.root(getContext()));
+                ret.put("emulator", IntegrityCheck.emulator());
+                ret.put("debugger", IntegrityCheck.debugger(getContext()));
+                ret.put("frida", h[0]);
+                ret.put("hook_framework", h[1]);
+                ret.put("installer", installerPackage());
+            } catch (Throwable t) {
+                ret.put("error", true);
+            }
+            call.resolve(ret);
+        }, "zp-integrity").start();
+    }
+
+    private String installerPackage() {
+        try {
+            if (Build.VERSION.SDK_INT >= 30) {
+                return String.valueOf(getContext().getPackageManager()
+                        .getInstallSourceInfo(getContext().getPackageName()).getInstallingPackageName());
+            }
+            @SuppressWarnings("deprecation")
+            String i = getContext().getPackageManager().getInstallerPackageName(getContext().getPackageName());
+            return String.valueOf(i);
+        } catch (Throwable t) {
+            return "";
+        }
+    }
+
     /** Stable, privacy-safe per-device id (SHA-256 of ANDROID_ID) used only for referral abuse checks. */
     @PluginMethod
     public void getDeviceId(PluginCall call) {

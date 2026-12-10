@@ -13,6 +13,7 @@ import { getNativeDeviceId } from '../native/androidBridges';
 import { getDetectiveRank, toPersianDigits } from '../logic/gameRules';
 import type { CaseProgress, DailyChestState, PlayerState } from '../types/game';
 import { flushCoinSpends, flushPurchaseReceipts } from './rewardsApi';
+import { reportIntegrity } from './integrity';
 
 /** Anti-cheat schema marker: saves with acv >= 1 are clamped server-side to the coin ceiling. */
 export const CLOUD_SAVE_ACV = 1;
@@ -335,6 +336,7 @@ export async function completeSignIn(session: Session): Promise<AccountAuthResul
     const deviceId = await getDeviceId();
     const { data: prof, error: profErr } = await sb.rpc('zp_ensure_profile', { p_device: deviceId || null });
     if (profErr) return { ok: false, error: lockMessageFrom(profErr) ?? NETWORK_FA };
+    void reportIntegrity(true);
     const { data: saveRow } = await sb
       .from('game_saves')
       .select('save_data')

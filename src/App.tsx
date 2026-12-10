@@ -138,6 +138,7 @@ import { getSupabase, setClientContext } from './services/supabaseClient';
 import { notePlayActivity, notePlaySolved } from './services/playSession';
 import { getNativeVersionCode } from './native/androidBridges';
 import { getDeviceId } from './services/cloudAccount';
+import { reportIntegrity } from './services/integrity';
 
 // anti-tamper context (versionCode + install id) for every Supabase call; best effort, before first sync
 let playCtx: { device: string; build: number } = { device: '', build: 0 };
@@ -145,6 +146,7 @@ Promise.all([getNativeVersionCode(), getDeviceId()])
   .then(([build, device]) => {
     playCtx = { device, build };
     setClientContext(build || null, device || null);
+    void reportIntegrity();
   })
   .catch(() => {});
 import {

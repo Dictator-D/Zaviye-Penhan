@@ -37,7 +37,18 @@ interface ZaviehNativePlugin {
   requestNotificationPermission(): Promise<{ requested: boolean }>;
   setNotificationsEnabled(opts: { enabled: boolean }): Promise<void>;
   getDeviceId(): Promise<{ deviceId: string }>;
+  getIntegrity(): Promise<NativeIntegrity>;
   openStore(opts: { deepLink: string; webUrl: string }): Promise<{ opened: 'myket' | 'web' | 'none' }>;
+}
+
+export interface NativeIntegrity {
+  cert?: string;
+  root?: boolean;
+  emulator?: boolean;
+  debugger?: boolean;
+  frida?: boolean;
+  hook_framework?: boolean;
+  installer?: string;
 }
 
 const ZaviehNative = registerPlugin<ZaviehNativePlugin>('ZaviehNative');
@@ -149,6 +160,16 @@ export async function getNativeDeviceId(): Promise<string> {
     return res?.deviceId || '';
   } catch {
     return '';
+  }
+}
+
+/** Anti-tamper signals from the native shell (null on the web / older shells). Flag only. */
+export async function getNativeIntegrity(): Promise<NativeIntegrity | null> {
+  if (!Capacitor.isNativePlatform() || Capacitor.getPlatform() !== 'android') return null;
+  try {
+    return (await ZaviehNative.getIntegrity()) ?? null;
+  } catch {
+    return null;
   }
 }
 
