@@ -38,6 +38,12 @@ export interface AppVersionConfig {
   /** What is new in the latest version, shown as an ordered bullet list. */
   changelog: string[];
   updatedAt: string | null;
+  /**
+   * 1.3.3: explicit store-publish flag kept on the server (admin PUT). release.json's version is
+   * announced (latestVersionCode / name / changelog) only once this is >= its versionCode or
+   * release.json itself says storePublished: true. Older apps ignore this field.
+   */
+  publishedVersionCode: number;
 }
 
 export const DEFAULT_APP_CONFIG: AppVersionConfig = {
@@ -52,6 +58,7 @@ export const DEFAULT_APP_CONFIG: AppVersionConfig = {
   softMessage: 'نسخه جدید بازی توی مایکت منتظرته؛ سریع‌تر، روان‌تر و با کلی چیز تازه.',
   changelog: [],
   updatedAt: null,
+  publishedVersionCode: 0,
 };
 
 export type GateKind = 'hard' | 'soft' | 'none';
@@ -116,6 +123,63 @@ export function normaliseAppConfig(raw: unknown, base: AppVersionConfig = DEFAUL
     softMessage: toText(r.softMessage, base.softMessage, 320),
     changelog: 'changelog' in r ? normaliseChangelog(r.changelog) : [...base.changelog],
     updatedAt: typeof r.updatedAt === 'string' ? r.updatedAt.slice(0, 40) : base.updatedAt,
+    publishedVersionCode: toCode(r.publishedVersionCode, base.publishedVersionCode ?? 0),
+  };
+}
+
+/* ----------------------------------------------------------------------------
+ * 1.3.3: release.json (repo root) is the single source of the newest version's info:
+ * versionCode, versionName, changelog, store link, message, storePublished.
+ * The Worker merges it into /api/app/config ONLY after the store publish (never before),
+ * and it never touches minVersionCode: the hard gate stays a manual admin decision.
+ * -------------------------------------------------------------------------- */
+export interface ReleaseInfo {
+  versionCode: number;
+  versionName: string;
+  storePublished: boolean;
+  storeUrl: string;
+  storeDeepLink: string;
+  message: string;
+  changelog: string[];
+}
+
+export function normaliseRelease(raw: unknown): ReleaseInfo | null {
+  const r = raw && typeof raw === 'object' ? (raw as Record<string, unknown>) : null;
+  if (!r) return null;
+  const versionCode = toCode(r.versionCode, 0);
+  const versionName = toText(r.versionName, '', 32);
+  if (versionCode <= 0 || !/^\d+\.\d+\.\d+$/.test(versionName)) return null;
+  return {
+    versionCode,
+    versionName,
+    storePublished: r.storePublished === true,
+    storeUrl: 'storeUrl' in r ? toStoreUrl(r.storeUrl) : DEFAULT_STORE_URL,
+    storeDeepLink: 'storeDeepLink' in r ? toDeepLink(r.storeDeepLink) : DEFAULT_STORE_DEEP_LINK,
+    message: toText(r.message, '', 320),
+    changelog: normaliseChangelog(r.changelog),
+  };
+}
+
+export function isReleasePublished(release: ReleaseInfo, config: AppVersionConfig): boolean {
+  return release.storePublished || (config.publishedVersionCode ?? 0) >= release.versionCode;
+}
+
+/**
+ * The config players see: the stored (admin) config, plus release.json's version info once that
+ * version is published on the store and newer than what the config already announces.
+ * minVersionCode, titles and the hard-gate message are never changed here.
+ */
+export function applyRelease(config: AppVersionConfig, release: ReleaseInfo | null): AppVersionConfig {
+  if (!release || !isReleasePublished(release, config)) return config;
+  if (release.versionCode <= config.latestVersionCode) return config;
+  return {
+    ...config,
+    latestVersionCode: release.versionCode,
+    latestVersionName: release.versionName,
+    storeUrl: release.storeUrl,
+    storeDeepLink: release.storeDeepLink,
+    softMessage: release.message || config.softMessage,
+    changelog: release.changelog.length ? release.changelog : config.changelog,
   };
 }
 
