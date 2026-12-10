@@ -1,0 +1,96 @@
+# Anti-tamper, Lock / Kick / Hard-Block, admin alerts and broadcasts
+
+Server side of «زاویه پنهان» (Worker `zaviye-penhan-api` + Supabase). Migrations `009_anti_tamper.sql`,
+`010_admin_alerts_broadcast.sql`, `011_admin_email_alerts.sql` (applied live 2026-12-10). No secrets in this file.
+
+## Principles
+
+* The client is never trusted for coins, wins or purchases. Coins only grow through server rows
+  (`coin_grants` → `coin_ledger`, verified `myket_purchases`), and the cloud-save guard (004/006) limits the stored balance.
+* **Shadow mode by default.** Detections are logged and flag users; nothing is refused automatically
+  until the admin turns on *strict mode* (globally or per build). Auto-lock is off. Only admin actions lock.
+* Admin accounts (`zp_private.admins`) can never be locked, kicked or auto-locked, and never inherit a device lock.
+* Every gate fails open: a bug in the security code never blocks an honest player.
+
+## What runs where
+
+| Piece | Where |
+|---|---|
+| Gate on every signed-in player write: revoked session → 401, lock → 423 (lock JSON) / 503 (network-style), rate limits (strict only → 429) | `zp_private.sec_gate_core`, injected at the top of `zp_ensure_profile`, `zp_claim_coin_grants`, `zp_ad_reward`, `zp_redeem_referral`, `zp_redeem_gift_code`, `zp_telegram_link_start`; cloud save via trigger `game_saves_a_sec` |
+| HTTP status of a refusal | PostgREST `response.status` (the refusal and its log row are committed; the save row is skipped) |
+| Save payload normalisation (always on) | `solved_count` = valid solved ids that are really solved in `cases`; `stars_total` = Σ stars clamped 0..3 |
+| Save detections | tampered counts / ids / stars / items, impossible solve rate, solve burst, bot-speed questions, impossible case time, clock ahead, XP jump, fresh account with high progress, solve without a server play session (future APK) |
+| Worker detections | nonce replay, stale timestamp, bad nonce, rate limits, bad purchase payload, rejected / forged receipt, Myket API mismatch, nonce store down |
+| Coin-guard / IAP events | `zp_private.ac_events` mirrored into the feed (`ac:*`) |
+| Feed / flags | `zp_private.sec_events` (90 days), `zp_private.sec_flags` (score over `flag_window_days`, re-opened after "cleared" only by new events) |
+| Locks | `zp_private.account_locks`, `zp_private.device_locks`, `zp_private.user_devices`, `zp_private.session_kicks` |
+| Live config | `public.reward_config` key `security` (not readable by players) |
+
+### Lock / Kick / Hard-Block / Unlock
+
+* **Lock** (`user_lock {id, reason, minutes?}`): account lock (optional end), the account's known devices get a device lock,
+  all sessions are revoked (`auth.sessions` deleted + `session_kicks`, so an access token issued before the kick gets 401
+  until it expires). While locked: no save is stored, no grant / ad / gift code / referral / Telegram reward,
+  sign-in profile call refused. Response: 423 + lock JSON, or 503 when `lock_response = network`.
+* **Hard-Block** (`user_hardblock {id, reason}`): permanent, always answered with a network-style 503, every device the
+  account uses later is added to the device locks, and any other account that signs in on a blocked device is blocked too.
+* **Kick** (`user_kick {id, reason}`): sessions revoked only; the player can sign in again.
+* **Unlock** (`user_unlock {id, reason, cascade=true}`): removes the account lock, its device locks and the locks other
+  accounts inherited from it.
+* Another Google account on the same install: the install id (hashed ANDROID_ID, sent by every shipped APK in
+  `zp_ensure_profile(p_device)`) is matched against device locks on sign-in → the new account inherits the lock (sticky).
+* Real-money purchases of a locked account are still recorded (never lost); the Worker answers 423/503 so the 1.3.1 app
+  keeps the receipt and gets its coins after an unlock.
+
+### Strict mode and builds
+
+Build keys: `acv0` (≤ 1.2, no `acv` in the save), `acv1` (1.3.0 = vc4 and 1.3.1 = vc5 — the shipped apps cannot be told
+apart), `vc<N>` (future APKs that send `X-ZP-Build`), `unknown` (RPCs without a build header). Strict = refuse a save with a
+high-severity detection (409 / 503), refuse rate-limited calls (429), refuse an impossibly fast `zp_play_finish`.
+
+### Myket server API (adapter, OFF)
+
+`worker/src/security.ts` → `POST https://developer.myket.ir/api/partners/applications/{pkg}/purchases/products/{sku}/verify`
+with `X-Access-Token`. Needs Worker secret `MYKET_ACCESS_TOKEN` (Myket developer panel → access tokens / "توکن صحت‌سنجی")
+and `MYKET_API_MODE` = `shadow` (log mismatches) or `enforce` (a purchase Myket does not confirm is not credited; Myket
+unreachable → 503, the app retries). RSA receipt check, SKU → coins mapping (server only) and one-token-once stay as before.
+
+## Admin API (`POST /api/panel/rpc`, Google JWT + allowlist + PIN session + audit log)
+
+| action | args |
+|---|---|
+| `sec_feed` | `hours, minSeverity, kind, userId, deviceId, ipHash` |
+| `sec_flags` / `sec_flag_review` | `status` / `id, status (open|reviewed|cleared), reason` |
+| `user_security` | `id` (lock, kick, sessions, score, devices, events) |
+| `user_lock` / `user_hardblock` / `user_kick` / `user_unlock` | `id, reason[, minutes][, cascade]` |
+| `sec_config_get` / `sec_config_set` | `patch: {strict:{global, builds:{…}}, lock_response, lock_message, auto_flag, flag_score, flag_window_days, auto_lock, auto_lock_score, auto_lock_minutes, weights, solve{…}, rl{…}}, reason` |
+| `sec_device` | `deviceId` |
+| `alerts_list` / `alerts_read` / `alerts_config_get` / `alerts_config_set` | admin alerts |
+| `alerts_token` (Worker) | 90-day read-only poll token for the admin phone |
+| `broadcast` | `type (message|case|coin_pack|chest|wheel|event|system), target (all|user|build), userId, build (acv0|acv1|nosave), title, body, coins 0..1000, expiresHours, reason` |
+| `notify_ping` / `notify_ping_get` (Worker) | `label` (outside-game ping for shipped APKs) |
+
+`POST /api/panel/alerts/poll` (header `X-ZP-Alert-Token`, body `{sinceId}`) is the background poll; it is revoked by
+admin logout / PIN change (session epoch). Mutating actions need a `reason` (≥ 3 chars) and are written to `admin_audit_log`.
+
+Player RPCs added: `zp_my_security_status()`, `zp_play_start(p_case, p_device, p_build)`, `zp_play_finish(p_session, p_nonce, p_solved, p_questions)`.
+
+## Notifications
+
+* **Admin alerts** (`zp_private.admin_events`): verified purchase, rejected / forged purchase, new suspicious flag, lock
+  (admin / auto / device), gift-code redeem, sign-up, server 5xx (throttled), high-severity detections (throttled).
+  Shown in the admin app (bell + unread badge) and as Android notifications from the admin app's WorkManager
+  (every 15 min + on app open).
+* **E-mail**: Worker cron `*/5 * * * *` → `zp_srv_alerts_email` decides the batch (digest at most every 15 min; urgent
+  kinds sooner, at most every 5 min; ≤ 40 mails/day) → Resend (free tier, sender `onboarding@resend.dev`, which only
+  delivers to the Resend account's own address). Secret `RESEND_API_KEY`. Toggle / recipient / timing in the admin app.
+* **Admin → players**: `broadcast` writes inbox rows (`public.notifications`) and optional coin gifts (`coin_grants`),
+  shown in the game's existing inbox. Outside the game the shipped APKs only show `notify_ping` (players who finished all
+  cases, ~12 h, fixed title); the unreleased client branch `feature/anti-tamper-client` shows every broadcast as a system
+  notification (every 4 h).
+
+## Testing safely
+
+Use throwaway Supabase users (admin API, `@example.com`) and fake install ids (`zpattest…`); never the owner account.
+Scripts used for the live run are kept outside the repo (they read local secrets). Clean up: delete the test users
+(cascades), their `sec_events`, `device_locks`, `admin_events` and any test admin allowlist row.

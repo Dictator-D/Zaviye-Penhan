@@ -54,3 +54,5 @@ Retention 45 days.
 `007_admin_panel.sql` (tables, gateway, actions, error log, IAP views, anti-cheat switches) and
 `008_admin_restriction_hooks.sql` (live player functions with the restriction check). Both applied live 2026-12-09.
 The save-guard part is inside `006_iap_hardening.sql`.
+
+Anti-tamper, Lock / Kick / Hard-Block, admin alerts and broadcasts: see `docs/security-anti-tamper.md` (migrations 009–011).

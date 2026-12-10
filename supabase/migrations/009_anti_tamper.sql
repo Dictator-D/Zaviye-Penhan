@@ -522,7 +522,7 @@ begin
        where coalesce(cases->(i::text)->>'clearedViaSolution', '') <> 'true'
          and not exists (select 1 from zp_private.play_sessions p where p.user_id = new.user_id and p.case_id = i
                           and p.status = 'done' and p.solved and p.finished_at > now() - interval '48 hours');
-      if missing > 0 then hits := hits || jsonb_build_object('k', 'solve_without_session', 's', 3, 'd', jsonb_build_object('n', missing)); end if;
+      if missing > 0 then hits := hits || jsonb_build_object('k', 'solve_without_session', 's', 2, 'd', jsonb_build_object('n', missing)); end if;
     end if;
   end if;
 
