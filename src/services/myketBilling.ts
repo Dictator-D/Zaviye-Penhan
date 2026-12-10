@@ -98,8 +98,22 @@ export interface MyketReceipt {
   token: string;
 }
 
+/** 1.3.3: a paid receipt the native shell persisted before consuming it (survives kill / crash / offline). */
+export interface NativePendingPurchase {
+  token: string;
+  sku: string;
+  orderId?: string;
+  originalJson: string;
+  signature: string;
+  at?: number;
+}
+
 export interface ExternalMyketBillingBridge {
   purchaseProduct: (productKey: MyketProductKey) => Promise<NativeMyketBillingResult>;
+  /** 1.3.3 (optional): receipts persisted natively that the web layer has not adopted yet */
+  pendingPurchases?: () => Promise<NativePendingPurchase[]>;
+  /** 1.3.3 (optional): the web layer has the receipt in its own queue — drop the native copy */
+  ackPurchase?: (token: string) => Promise<void>;
 }
 
 export type MyketPurchaseOutcome =

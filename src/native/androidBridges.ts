@@ -16,6 +16,7 @@ import type {
   ExternalMyketBillingBridge,
   MyketProductKey,
   NativeMyketBillingResult,
+  NativePendingPurchase,
 } from '../services/myketBilling';
 import type { PlayerSegmentSnapshot } from '../types/game';
 
@@ -29,6 +30,9 @@ interface ZaviehNativePlugin {
   showRewarded(opts: { placement: string }): Promise<NativeAdResult>;
   showInterstitial(opts: { placement: string }): Promise<NativeAdResult>;
   purchase(opts: { sku: string }): Promise<NativeMyketBillingResult>;
+  /** 1.3.3: receipts persisted natively before consume, not yet adopted by the web layer */
+  getPendingPurchases(): Promise<{ purchases: NativePendingPurchase[] }>;
+  ackPurchase(opts: { token: string }): Promise<void>;
   updateSegment(opts: {
     segment: string;
     activeCaseTitle: string;
@@ -92,6 +96,21 @@ export async function initAndroidNativeBridges(): Promise<void> {
         return await ZaviehNative.purchase({ sku: productKey });
       } catch {
         return { purchased: false, verified: false, reason: 'failed' };
+      }
+    },
+    pendingPurchases: async () => {
+      try {
+        const r = await ZaviehNative.getPendingPurchases();
+        return Array.isArray(r?.purchases) ? r.purchases : [];
+      } catch {
+        return [];
+      }
+    },
+    ackPurchase: async (token: string) => {
+      try {
+        await ZaviehNative.ackPurchase({ token });
+      } catch {
+        // kept natively; adopted again next time (idempotent by token)
       }
     },
   };

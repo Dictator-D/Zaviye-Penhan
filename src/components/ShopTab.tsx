@@ -41,6 +41,8 @@ interface ShopTabProps {
   purchasingBundleKey: MyketProductKey | null;
   /** true while the server confirms a paid purchase's receipt */
   purchaseVerifying?: boolean;
+  /** 1.3.3: packs with a paid purchase still waiting for the server */
+  pendingSkus?: string[];
   onStartRewardVideo: (kind: 'double_chest' | 'daily_ad') => void;
   inviteCode: string;
   onRedeemReferralCode: (code: string) => Promise<{ ok: boolean; message: string }>;
@@ -57,6 +59,7 @@ export const ShopTab: React.FC<ShopTabProps> = ({
   adLoadingPlacement,
   purchasingBundleKey,
   purchaseVerifying = false,
+  pendingSkus = [],
   onStartRewardVideo,
   inviteCode,
   onRedeemReferralCode,
@@ -420,8 +423,10 @@ export const ShopTab: React.FC<ShopTabProps> = ({
                 >
                   {isLoading ? (
                     <span className="text-[10px] leading-tight">
-                      {purchaseVerifying ? 'در حال تأیید خرید…' : 'در حال اتصال به درگاه مایکت...'}
+                      {purchaseVerifying ? 'در حال بررسی…' : 'در حال اتصال به درگاه مایکت...'}
                     </span>
+                  ) : pendingSkus.includes(bundle.productKey) ? (
+                    <span className="text-[10px] leading-tight">در حال بررسی…</span>
                   ) : (
                     <span className="whitespace-nowrap">{bundle.priceLabelFa}</span>
                   )}

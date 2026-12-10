@@ -340,6 +340,7 @@ public class ZaviehNativePlugin extends Plugin {
                 billingSetupFinished = true;
                 billingReady = result != null && result.isSuccess();
                 if (!billingReady) Log.w(TAG, "Myket setup failed: " + (result != null ? result.getMessage() : "null"));
+                else recoverOwnedInBackground();
             });
         } catch (Throwable t) {
             Log.w(TAG, "Myket init failed", t);
@@ -364,18 +365,108 @@ public class ZaviehNativePlugin extends Plugin {
         call.resolve(ret);
     }
 
-    /** Consume first, then report success — the game credits coins only after consume succeeds. */
+    // ---- 1.3.3: paid receipts survive a kill / crash between consume and the game crediting them ----
+    // Every receipt is written to SharedPreferences BEFORE it is consumed. The web layer adopts it into
+    // its own queue (getPendingPurchases) and only then removes it here (ackPurchase). Crediting is
+    // idempotent per purchase token on the JS side, so a receipt delivered twice is paid once.
+    private static final String IAP_PREFS = "zp_iap_pending_v1";
+    private static final Object IAP_LOCK = new Object();
+
+    private android.content.SharedPreferences iapPrefs() {
+        return getContext().getSharedPreferences(IAP_PREFS, android.content.Context.MODE_PRIVATE);
+    }
+
+    private void persistPending(Purchase p) {
+        if (p == null || !has(p.getToken())) return;
+        try {
+            org.json.JSONObject o = new org.json.JSONObject();
+            o.put("token", p.getToken());
+            o.put("sku", p.getSku());
+            o.put("orderId", p.getOrderId() == null ? "" : p.getOrderId());
+            o.put("originalJson", p.getOriginalJson());
+            o.put("signature", p.getSignature());
+            o.put("at", System.currentTimeMillis());
+            synchronized (IAP_LOCK) {
+                iapPrefs().edit().putString(p.getToken(), o.toString()).commit(); // synchronous on purpose
+            }
+        } catch (Throwable t) {
+            Log.w(TAG, "persistPending failed", t);
+        }
+    }
+
+    private void dropPending(String token) {
+        if (!has(token)) return;
+        synchronized (IAP_LOCK) {
+            iapPrefs().edit().remove(token).commit();
+        }
+    }
+
+    @PluginMethod
+    public void getPendingPurchases(PluginCall call) {
+        com.getcapacitor.JSArray arr = new com.getcapacitor.JSArray();
+        try {
+            synchronized (IAP_LOCK) {
+                for (Object v : iapPrefs().getAll().values()) {
+                    if (!(v instanceof String)) continue;
+                    try {
+                        arr.put(new org.json.JSONObject((String) v));
+                    } catch (Throwable ignored) {
+                    }
+                }
+            }
+        } catch (Throwable t) {
+            Log.w(TAG, "getPendingPurchases failed", t);
+        }
+        JSObject ret = new JSObject();
+        ret.put("purchases", arr);
+        call.resolve(ret);
+    }
+
+    @PluginMethod
+    public void ackPurchase(PluginCall call) {
+        dropPending(call.getString("token", ""));
+        call.resolve();
+    }
+
+    /** Persist, then consume, then report success. If consume fails the purchase stays owned on Myket (recovered later). */
     private void consumeAndResolve(final PluginCall call, final Purchase purchase) {
+        persistPending(purchase);
         try {
             iabHelper.consumeAsync(purchase, (consumed, result) -> {
                 if (result != null && result.isSuccess()) {
-                    resolvePurchase(call, true, "verified", consumed != null ? consumed : purchase);
+                    resolvePurchase(call, true, "verified", purchase);
                 } else {
+                    dropPending(purchase.getToken()); // not consumed: still owned, recovered via ALREADY_OWNED / startup
                     resolvePurchase(call, false, "failed", null);
                 }
             });
         } catch (Throwable t) {
+            dropPending(purchase.getToken());
             resolvePurchase(call, false, "failed", null);
+        }
+    }
+
+    /** At startup: any paid coin pack that was never consumed (app killed mid-flow) is persisted + consumed. */
+    private void recoverOwnedInBackground() {
+        try {
+            iabHelper.queryInventoryAsync(false, COIN_SKUS, (result, inventory) -> {
+                if (result == null || result.isFailure() || inventory == null) return;
+                for (String sku : COIN_SKUS) {
+                    final Purchase owned = inventory.getPurchase(sku);
+                    if (owned == null || !has(owned.getToken())) continue;
+                    persistPending(owned);
+                    try {
+                        iabHelper.consumeAsync(owned, (c, r) -> {
+                            if (r == null || !r.isSuccess()) dropPending(owned.getToken());
+                        });
+                    } catch (Throwable t) {
+                        dropPending(owned.getToken());
+                    }
+                    return; // IabHelper runs one async operation at a time; the rest on the next launch
+                }
+            });
+        } catch (Throwable t) {
+            Log.w(TAG, "recoverOwnedInBackground failed", t);
         }
     }
 

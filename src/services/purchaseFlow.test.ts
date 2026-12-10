@@ -117,7 +117,7 @@ test('duplicate answers and repeated tokens credit nothing extra', async () => {
   replies = [{ status: 200, body: { ok: true, valid: true } }];
   assert.equal(await confirmPurchaseReceipt(receipt()), 'credit');
   // the same purchase reported again on this device
-  assert.equal(await confirmPurchaseReceipt(receipt()), 'duplicate');
+  assert.equal(await confirmPurchaseReceipt(receipt()), 'already_credited'); // 1.3.3: credited token set
   await flushPurchaseReceipts(); // let the background flush it started finish
   // after sign-in the server answers duplicate (already in the ledger)
   signedIn = true;
@@ -179,4 +179,74 @@ test('rewarded ad: server limit reached grants nothing; offline fails open', () 
   assert.equal(adRewardGrantDecision(interpretAdRewardRpc({ ok: true, allowed: true }, null)), 'grant');
   assert.equal(adRewardGrantDecision(interpretAdRewardRpc(null, { message: 'network' })), 'grant');
   assert.equal(interpretAdRewardRpc({ ok: false }, null), 'offline');
+});
+
+/* ---------------------------------------------------------------------------
+ * 1.3.3: native receipts persisted before consume are adopted once; a token is never paid twice.
+ * ------------------------------------------------------------------------- */
+const { adoptNativeReceipts, setLivePurchaseActive, isTokenCredited, pendingPurchaseSkus } = await import('./rewardsApi');
+
+function fakeBridge(pending: Array<{ token: string; sku: string; originalJson: string; signature: string }>) {
+  const acked: string[] = [];
+  const left = [...pending];
+  return {
+    acked,
+    bridge: {
+      purchaseProduct: async () => ({ purchased: false, verified: false }),
+      pendingPurchases: async () => left.filter((p) => !acked.includes(p.token)),
+      ackPurchase: async (t: string) => void acked.push(t),
+    },
+  };
+}
+
+test('1.3.3 adopt: a receipt left natively (app killed after payment) is verified and credited exactly once', async () => {
+  const { bridge, acked } = fakeBridge([receipt('kill-1')]);
+  replies = [{ status: 200, body: { ok: true, duplicate: false, coins: 500 } }];
+  assert.equal(await adoptNativeReceipts(bridge), 1);
+  assert.deepEqual(credits, [[500, 'coins_500']]);
+  assert.deepEqual(acked, ['kill-1']);
+  assert.equal(isTokenCredited('kill-1'), true);
+  // delivered again (ack lost): server would say duplicate ok — still nothing paid
+  const again = fakeBridge([receipt('kill-1')]);
+  replies = [{ status: 200, body: { ok: true, duplicate: true, coins: 500 } }];
+  assert.equal(await adoptNativeReceipts(again.bridge), 0);
+  assert.deepEqual(again.acked, ['kill-1']);
+  assert.deepEqual(credits, [[500, 'coins_500']]);
+});
+
+test('1.3.3 adopt: offline → queued uncredited («در حال بررسی»), credited by the next flush once', async () => {
+  const { bridge } = fakeBridge([receipt('off-1')]);
+  replies = ['network-error'];
+  assert.equal(await adoptNativeReceipts(bridge), 1);
+  assert.deepEqual(credits, []);
+  assert.deepEqual(pendingPurchaseSkus(), ['coins_500']);
+  replies = [{ status: 200, body: { ok: true, coins: 500 } }];
+  await flushPurchaseReceipts();
+  replies = [{ status: 200, body: { ok: true, duplicate: true, coins: 500 } }];
+  await flushPurchaseReceipts();
+  assert.deepEqual(credits, [[500, 'coins_500']]);
+  assert.deepEqual(pendingPurchaseSkus(), []);
+});
+
+test('1.3.3 adopt waits while the live purchase flow owns the receipt', async () => {
+  const { bridge, acked } = fakeBridge([receipt('live-1')]);
+  setLivePurchaseActive(true);
+  assert.equal(await adoptNativeReceipts(bridge), 0);
+  assert.deepEqual(acked, []);
+  setLivePurchaseActive(false);
+});
+
+test('1.3.3 confirm: an already credited token is never paid again (live flow after adoption)', async () => {
+  replies = [{ status: 200, body: { ok: true, coins: 500 } }];
+  assert.equal(await confirmPurchaseReceipt(receipt('twice-1')), 'credit');
+  replies = [{ status: 200, body: { ok: true, duplicate: true, coins: 500 } }];
+  assert.equal(await confirmPurchaseReceipt(receipt('twice-1')), 'already_credited');
+  assert.equal(calls.length, 1);
+});
+
+test('1.3.3 locked account (423) keeps the receipt queued and pays nothing yet', async () => {
+  replies = [{ status: 423, body: { ok: false, error: 'account_locked' } }];
+  assert.equal(await confirmPurchaseReceipt(receipt('lock-1')), 'defer');
+  assert.deepEqual(credits, []);
+  assert.equal(queue().some((q) => q.token === 'lock-1' && q.credited === false), true);
 });

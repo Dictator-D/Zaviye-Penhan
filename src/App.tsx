@@ -1,4 +1,5 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { syncedVideosWatched } from './logic/purchaseLedger';
 import { AnimatePresence, motion } from 'motion/react';
 import { VALID_GIFT_REFERRAL_CODES, type DetectiveGearItem } from './data/cases';
 import {
@@ -74,6 +75,9 @@ import {
   fetchTelegramRewarded,
   confirmPurchaseReceipt,
   flushPurchaseReceipts,
+  adoptNativeReceipts,
+  pendingPurchaseSkus,
+  setLivePurchaseActive,
   setPurchaseCreditHandler,
   adRemainingToday,
   skipCaseOnServer,
@@ -242,6 +246,10 @@ export default function App() {
   const [simulateAdFailure, setSimulateAdFailure] = useState(false);
   const [purchasingBundleKey, setPurchasingBundleKey] = useState<MyketProductKey | null>(null);
   const [purchaseVerifying, setPurchaseVerifying] = useState(false);
+  // 1.3.3: packs with a paid purchase still waiting for the server («در حال بررسی»)
+  const [pendingSkus, setPendingSkus] = useState<string[]>(() => pendingPurchaseSkus());
+  const purchaseBusyRef = useRef(false);
+  const rewardedAdBusyRef = useRef(false);
   const [simulateMyketPurchase, setSimulateMyketPurchase] = useState(false);
   const [accountSession, setAccountSession] = useState<CloudAccountSession | null>(() =>
     loadAccountSession()
@@ -370,6 +378,7 @@ export default function App() {
   useEffect(() => {
     setPurchaseCreditHandler((coins, sku) => {
       const bundle = getMyketCoinBundleByKey(sku as MyketProductKey);
+      window.setTimeout(() => setPendingSkus(pendingPurchaseSkus()), 0);
       setState((prev) => ({ ...prev, coins: prev.coins + coins }));
       setCelebration({
         mode: 'purchase',
@@ -383,19 +392,49 @@ export default function App() {
         flyCoinsOnClaim: true,
       });
     });
-    flushPurchaseReceipts().catch(() => {});
+    // 1.3.3: adopt receipts the native shell kept (app killed after payment), then flush
+    const syncPurchases = () => {
+      adoptNativeReceipts(getAttachedNativeMyketBridge())
+        .catch(() => 0)
+        .then(() => flushPurchaseReceipts())
+        .catch(() => 0)
+        .finally(() => setPendingSkus(pendingPurchaseSkus()));
+    };
+    syncPurchases();
+    // the Android bridge attaches asynchronously at launch: look again shortly after
+    const lateAdopt = window.setTimeout(syncPurchases, 2500);
     // retry purchases still waiting for the server when the network or the app comes back
     const retry = () => {
-      if (!document.hidden) flushPurchaseReceipts().catch(() => {});
+      if (!document.hidden) syncPurchases();
     };
     window.addEventListener('online', retry);
     document.addEventListener('visibilitychange', retry);
     return () => {
+      window.clearTimeout(lateAdopt);
       setPurchaseCreditHandler(null);
       window.removeEventListener('online', retry);
       document.removeEventListener('visibilitychange', retry);
     };
   }, []);
+  // 1.3.3: opening the shop syncs today's rewarded-video count with the server's cap (signed in only)
+  useEffect(() => {
+    if (activeTab !== 'shop' || !accountSession) return;
+    let alive = true;
+    adRemainingToday('rewarded_shop_coins')
+      .then((left) => {
+        if (!alive || left === null) return;
+        setState((prev) => {
+          const watched = syncedVideosWatched(prev.dailyVideoWatched, MAX_DAILY_VIDEOS, left);
+          return watched === prev.dailyVideoWatched ? prev : { ...prev, dailyVideoWatched: watched };
+        });
+      })
+      .catch(() => {});
+    setPendingSkus(pendingPurchaseSkus());
+    return () => {
+      alive = false;
+    };
+  }, [activeTab, accountSession?.userId]);
+
   // v1.3.0: reward config (Telegram channel card on/off) + pending Myket receipts
   useEffect(() => {
     fetchRewardConfig().then(setRewardConfig).catch(() => {});
@@ -752,7 +791,30 @@ export default function App() {
     }
   }, []);
 
+  /** 1.3.3: the shop video count follows the server's daily cap (never gives videos back). */
+  const markShopVideosExhausted = useCallback(() => {
+    setState((prev) =>
+      prev.dailyVideoWatched >= MAX_DAILY_VIDEOS ? prev : { ...prev, dailyVideoWatched: MAX_DAILY_VIDEOS }
+    );
+  }, []);
+
   const handleRequestRewardedAd = async (
+    kind: 'double_chest' | 'daily_ad' | 'heart_refill' | 'wheel_bonus'
+  ) => {
+    // 1.3.3: one rewarded video at a time (a double tap never starts two ads / two rewards)
+    if (rewardedAdBusyRef.current) return;
+    rewardedAdBusyRef.current = true;
+    try {
+      await runRewardedAd(kind);
+    } catch {
+      setAdLoadingPlacement(null);
+      showToastMessage(AD_FAILURE_TOAST_FA);
+    } finally {
+      rewardedAdBusyRef.current = false;
+    }
+  };
+
+  const runRewardedAd = async (
     kind: 'double_chest' | 'daily_ad' | 'heart_refill' | 'wheel_bonus'
   ) => {
     const placementMap: Record<
@@ -802,8 +864,8 @@ export default function App() {
       const allowed = await adQuotaAllows(placement);
       if (!allowed) {
         setAdLoadingPlacement(null);
-        soundEngine.playWrongBuzz();
-        showToastMessage('سقف ویدیوهای جایزه‌دار امروز پر شده؛ فردا دوباره سر بزن.');
+        if (kind === 'daily_ad') markShopVideosExhausted();
+        showToastMessage(AD_DAILY_LIMIT_TOAST_FA);
         return;
       }
     }
@@ -816,6 +878,7 @@ export default function App() {
       // the cloud-save budget bounds that case)
       const report = await reportAdReward(placement, cfg.rewardCoins).catch(() => 'offline' as const);
       if (adRewardGrantDecision(report) === 'limit') {
+        if (kind === 'daily_ad') markShopVideosExhausted();
         showToastMessage(AD_DAILY_LIMIT_TOAST_FA);
         return;
       }
@@ -1168,12 +1231,36 @@ export default function App() {
   /* ==================== REAL-MONEY MYKET COIN BUNDLES BRIDGE ==================== */
 
   const handlePurchaseCoinBundle = async (productKey: MyketProductKey) => {
-    if (purchasingBundleKey) return;
-    const hasActiveGateway = Boolean(getAttachedNativeMyketBridge()) || simulateMyketPurchase;
+    // 1.3.3: one purchase at a time (a double tap never opens two payment flows)
+    if (purchasingBundleKey || purchaseBusyRef.current) return;
+    // 1.3.3: a paid pack of this kind still waits for the server: check again instead of paying twice
+    if (pendingPurchaseSkus().includes(productKey)) {
+      showToastMessage('خرید قبلی این بسته در حال بررسیه؛ به‌محض تأیید، سکه‌ها خودکار اضافه می‌شن.');
+      flushPurchaseReceipts()
+        .catch(() => 0)
+        .finally(() => setPendingSkus(pendingPurchaseSkus()));
+      return;
+    }
+    purchaseBusyRef.current = true;
+    try {
+      await runCoinBundlePurchase(productKey);
+    } finally {
+      purchaseBusyRef.current = false;
+      setLivePurchaseActive(false);
+      setPurchaseVerifying(false);
+      setPurchasingBundleKey(null);
+      setPendingSkus(pendingPurchaseSkus());
+    }
+  };
+
+  const runCoinBundlePurchase = async (productKey: MyketProductKey) => {
+    const nativeBridge = getAttachedNativeMyketBridge();
+    const hasActiveGateway = Boolean(nativeBridge) || simulateMyketPurchase;
     if (hasActiveGateway) {
       setPurchasingBundleKey(productKey);
     }
 
+    setLivePurchaseActive(true);
     const outcome = await initiateMyketBundlePurchase(productKey, {
       simulateSuccess: simulateMyketPurchase,
     });
@@ -1204,9 +1291,15 @@ export default function App() {
       const decision = await confirmPurchaseReceipt({ ...outcome.receipt, coins: outcome.bundle.coins }).catch(
         () => 'defer' as const
       );
+      // 1.3.3: the receipt now lives in the JS queue / credited set: drop the native copy
+      void nativeBridge?.ackPurchase?.(outcome.receipt.token).catch(() => undefined);
       setPurchaseVerifying(false);
       setPurchasingBundleKey(null);
       if (decision === 'duplicate') return; // already known on this device: credited once by the queue
+      if (decision === 'already_credited') {
+        showToastMessage('این خرید قبلاً تأیید شده و سکه‌هاش به خزانه‌ت اضافه شده.');
+        return;
+      }
       if (decision === 'reject') {
         soundEngine.playWrongBuzz();
         showToastMessage(MYKET_RECEIPT_INVALID_TOAST_FA);
@@ -2017,6 +2110,7 @@ export default function App() {
                       adLoadingPlacement={adLoadingPlacement}
                       purchasingBundleKey={purchasingBundleKey}
                       purchaseVerifying={purchaseVerifying}
+                      pendingSkus={pendingSkus}
                       onStartRewardVideo={(kind) => handleRequestRewardedAd(kind)}
                       inviteCode={accountSession?.inviteCode ?? ''}
                       onRedeemReferralCode={handleRedeemReferralCode}

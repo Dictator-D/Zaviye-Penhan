@@ -37,10 +37,15 @@ import {
   type ServerWheelResult,
 } from '../logic/serverRewards';
 import { interpretSkipRpc, type SkipServerAnswer } from '../logic/caseSkip';
+import { addCreditedToken, hasCreditedToken, planNativeAdoption } from '../logic/purchaseLedger';
+import type { ExternalMyketBillingBridge } from './myketBilling';
 
 const SPEND_QUEUE_KEY = 'zavieh_penhan_spend_queue_v1';
 const RECEIPT_QUEUE_KEY = 'zavieh_penhan_receipt_queue_v1';
 const REWARD_CONFIG_KEY = 'zavieh_penhan_reward_config_v1';
+/** 1.3.3: purchase tokens whose coins were already added on this device (exactly-once crediting) */
+const CREDITED_TOKENS_KEY = 'zavieh_penhan_credited_tokens_v1';
+const COIN_SKU_COINS: Record<string, number> = { coins_500: 500, coins_1500: 1500, coins_4000: 4000, coins_10000: 10000 };
 const REQUEST_TIMEOUT_MS = 9000;
 
 function readList<T>(key: string): T[] {
@@ -233,6 +238,20 @@ function removeReceipt(token: string): void {
   writeList(RECEIPT_QUEUE_KEY, readList<PurchaseReceipt>(RECEIPT_QUEUE_KEY).filter((q) => q.token !== token));
 }
 
+/** 1.3.3: was this purchase token already paid out on this device? */
+export function isTokenCredited(token: string): boolean {
+  return hasCreditedToken(readList<string>(CREDITED_TOKENS_KEY), token);
+}
+/** 1.3.3: written BEFORE the coins are added (a crash can lose a credit, never pay twice). */
+function markTokenCredited(token: string): void {
+  writeList(CREDITED_TOKENS_KEY, addCreditedToken(readList<string>(CREDITED_TOKENS_KEY), token));
+}
+
+/** 1.3.3: SKUs with a paid purchase whose coins still wait for the server («در حال بررسی»). */
+export function pendingPurchaseSkus(): string[] {
+  return [...new Set(readList<PurchaseReceipt>(RECEIPT_QUEUE_KEY).filter(isUncreditedReceipt).map((q) => q.sku))];
+}
+
 /** Called when a deferred purchase was accepted by the server: add its coins locally (once). */
 export type PurchaseCreditHandler = (coins: number, sku: string) => void;
 let creditHandler: PurchaseCreditHandler | null = null;
@@ -247,7 +266,12 @@ function currentReceipt(token: string): PurchaseReceipt | undefined {
 function creditDeferred(snapshot: PurchaseReceipt): boolean {
   const r = currentReceipt(snapshot.token);
   if (!r || !isUncreditedReceipt(r)) return true; // already credited (or gone): never pay twice
+  if (isTokenCredited(r.token)) {
+    updateReceipt(r.token, { credited: true }); // paid before (e.g. adopted twice): never again
+    return true;
+  }
   if (!creditHandler || !(Number(r.coins) > 0)) return false;
+  markTokenCredited(r.token);
   updateReceipt(r.token, { credited: true }); // mark first: a crash can never pay twice
   creditHandler(Number(r.coins), r.sku);
   return true;
@@ -283,10 +307,11 @@ const confirmingTokens = new Set<string>();
  * 'duplicate' = this purchase token is already known on this device (queued or being confirmed):
  * nothing is added here; a queued uncredited receipt is credited by the flush, exactly once.
  */
-export type ConfirmPurchaseDecision = PurchaseCreditDecision | 'duplicate';
+export type ConfirmPurchaseDecision = PurchaseCreditDecision | 'duplicate' | 'already_credited';
 
 export async function confirmPurchaseReceipt(r: Omit<PurchaseReceipt, 'addedAt' | 'attempts'>): Promise<ConfirmPurchaseDecision> {
   if (!r.token || !r.originalJson || !r.signature) return 'reject';
+  if (isTokenCredited(r.token)) return 'already_credited'; // 1.3.3: this receipt was paid out before
   if (confirmingTokens.has(r.token) || readList<PurchaseReceipt>(RECEIPT_QUEUE_KEY).some((q) => q.token === r.token)) {
     flushPurchaseReceipts().catch(() => {});
     return 'duplicate';
@@ -302,6 +327,7 @@ export async function confirmPurchaseReceipt(r: Omit<PurchaseReceipt, 'addedAt' 
     const decision = purchaseCreditDecision(jwt ? 'verify' : 'check', status, body as { ok?: boolean; final?: boolean; valid?: boolean } | null);
     if (decision === 'reject') removeReceipt(r.token);
     else if (decision === 'credit') {
+      markTokenCredited(r.token); // the caller adds the coins right after this returns
       if (jwt && status === 200) removeReceipt(r.token); // verified and recorded in the ledger
       else updateReceipt(r.token, { credited: true }); // signed out: still verified for an account after sign-in
     }
@@ -309,6 +335,45 @@ export async function confirmPurchaseReceipt(r: Omit<PurchaseReceipt, 'addedAt' 
   } finally {
     confirmingTokens.delete(r.token);
   }
+}
+
+/* 1.3.3: the live purchase flow owns its receipt until it returns; adoption leaves it alone meanwhile. */
+let livePurchaseActive = false;
+export function setLivePurchaseActive(active: boolean): void {
+  livePurchaseActive = active;
+}
+
+let adopting: Promise<number> | null = null;
+/**
+ * 1.3.3: takes receipts the native shell persisted before consume (app killed before the game saw
+ * them, crash, offline) into the JS queue as uncredited, drops the native copies, then flushes.
+ * Returns how many were adopted. Safe to call any time (launch, resume, online).
+ */
+export function adoptNativeReceipts(bridge: ExternalMyketBillingBridge | null): Promise<number> {
+  if (!bridge?.pendingPurchases || livePurchaseActive) return Promise.resolve(0);
+  if (adopting) return adopting;
+  adopting = (async () => {
+    const pending = await bridge.pendingPurchases!().catch(() => []);
+    if (!pending.length || livePurchaseActive) return 0;
+    const plan = planNativeAdoption(
+      pending,
+      readList<PurchaseReceipt>(RECEIPT_QUEUE_KEY).map((q) => q.token),
+      readList<string>(CREDITED_TOKENS_KEY),
+      Object.keys(COIN_SKU_COINS),
+      [...confirmingTokens]
+    );
+    for (const r of plan.toQueue) {
+      queuePurchaseReceipt({ ...r, credited: false, coins: COIN_SKU_COINS[r.sku] });
+    }
+    for (const t of plan.toAck) await bridge.ackPurchase?.(t).catch(() => undefined);
+    if (plan.toQueue.length) await flushPurchaseReceipts().catch(() => 0);
+    return plan.toQueue.length;
+  })()
+    .catch(() => 0)
+    .finally(() => {
+      adopting = null;
+    });
+  return adopting;
 }
 
 let flushingReceipts: Promise<number> | null = null;
