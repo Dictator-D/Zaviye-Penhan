@@ -81,7 +81,13 @@ import {
   startTelegramLink,
   type RewardConfig,
 } from './services/rewardsApi';
-import { adoptServerClamp, classifyRedeemCode, isSafeTelegramUrl } from './logic/rewards';
+import {
+  AD_DAILY_LIMIT_TOAST_FA,
+  adRewardGrantDecision,
+  adoptServerClamp,
+  classifyRedeemCode,
+  isSafeTelegramUrl,
+} from './logic/rewards';
 import { RewardsCard } from './components/RewardsCard';
 import { openStorePage } from './native/androidBridges';
 import type {
@@ -190,6 +196,7 @@ export default function App() {
   const [adLoadingPlacement, setAdLoadingPlacement] = useState<AdPlacementKey | null>(null);
   const [simulateAdFailure, setSimulateAdFailure] = useState(false);
   const [purchasingBundleKey, setPurchasingBundleKey] = useState<MyketProductKey | null>(null);
+  const [purchaseVerifying, setPurchaseVerifying] = useState(false);
   const [simulateMyketPurchase, setSimulateMyketPurchase] = useState(false);
   const [accountSession, setAccountSession] = useState<CloudAccountSession | null>(() =>
     loadAccountSession()
@@ -332,7 +339,17 @@ export default function App() {
       });
     });
     flushPurchaseReceipts().catch(() => {});
-    return () => setPurchaseCreditHandler(null);
+    // retry purchases still waiting for the server when the network or the app comes back
+    const retry = () => {
+      if (!document.hidden) flushPurchaseReceipts().catch(() => {});
+    };
+    window.addEventListener('online', retry);
+    document.addEventListener('visibilitychange', retry);
+    return () => {
+      setPurchaseCreditHandler(null);
+      window.removeEventListener('online', retry);
+      document.removeEventListener('visibilitychange', retry);
+    };
   }, []);
   // v1.3.0: reward config (Telegram channel card on/off) + pending Myket receipts
   useEffect(() => {
@@ -711,9 +728,8 @@ export default function App() {
       // hardening/iap: the server's daily cap is binding (offline / server trouble still fails open;
       // the cloud-save budget bounds that case)
       const report = await reportAdReward(placement, cfg.rewardCoins).catch(() => 'offline' as const);
-      if (report === 'denied') {
-        soundEngine.playWrongBuzz();
-        showToastMessage('سقف ویدیوهای جایزه‌دار امروز پر شده؛ فردا دوباره سر بزن.');
+      if (adRewardGrantDecision(report) === 'limit') {
+        showToastMessage(AD_DAILY_LIMIT_TOAST_FA);
         return;
       }
     }
@@ -1074,8 +1090,13 @@ export default function App() {
         return;
       }
       setPurchasingBundleKey(productKey);
-      const decision = await confirmPurchaseReceipt({ ...outcome.receipt, coins: outcome.bundle.coins });
+      setPurchaseVerifying(true);
+      const decision = await confirmPurchaseReceipt({ ...outcome.receipt, coins: outcome.bundle.coins }).catch(
+        () => 'defer' as const
+      );
+      setPurchaseVerifying(false);
       setPurchasingBundleKey(null);
+      if (decision === 'duplicate') return; // already known on this device: credited once by the queue
       if (decision === 'reject') {
         soundEngine.playWrongBuzz();
         showToastMessage(MYKET_RECEIPT_INVALID_TOAST_FA);
@@ -1809,6 +1830,7 @@ export default function App() {
                       state={state}
                       adLoadingPlacement={adLoadingPlacement}
                       purchasingBundleKey={purchasingBundleKey}
+                      purchaseVerifying={purchaseVerifying}
                       onStartRewardVideo={(kind) => handleRequestRewardedAd(kind)}
                       inviteCode={accountSession?.inviteCode ?? ''}
                       onRedeemReferralCode={handleRedeemReferralCode}

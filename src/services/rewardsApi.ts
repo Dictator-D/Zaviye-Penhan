@@ -21,6 +21,7 @@ import {
   dropSentSpends,
   enqueueReceipt,
   enqueueSpend,
+  interpretAdRewardRpc,
   isUncreditedReceipt,
   messageFor,
   purchaseCreditDecision,
@@ -50,7 +51,16 @@ function writeList<T>(key: string, list: T[]): void {
   }
 }
 
-async function accessToken(): Promise<string | null> {
+let tokenProvider: () => Promise<string | null> = sessionAccessToken;
+/** Tests only: replace the session lookup (no Supabase in unit tests). Pass null to restore. */
+export function __setAccessTokenProviderForTests(fn: (() => Promise<string | null>) | null): void {
+  tokenProvider = fn ?? sessionAccessToken;
+}
+function accessToken(): Promise<string | null> {
+  return tokenProvider();
+}
+
+async function sessionAccessToken(): Promise<string | null> {
   const sb = getSupabase();
   if (!sb) return null;
   try {
@@ -221,8 +231,13 @@ export function setPurchaseCreditHandler(fn: PurchaseCreditHandler | null): void
   creditHandler = fn;
 }
 
-function creditDeferred(r: PurchaseReceipt): boolean {
-  if (!isUncreditedReceipt(r)) return true;
+function currentReceipt(token: string): PurchaseReceipt | undefined {
+  return readList<PurchaseReceipt>(RECEIPT_QUEUE_KEY).find((q) => q.token === token);
+}
+
+function creditDeferred(snapshot: PurchaseReceipt): boolean {
+  const r = currentReceipt(snapshot.token);
+  if (!r || !isUncreditedReceipt(r)) return true; // already credited (or gone): never pay twice
   if (!creditHandler || !(Number(r.coins) > 0)) return false;
   updateReceipt(r.token, { credited: true }); // mark first: a crash can never pay twice
   creditHandler(Number(r.coins), r.sku);
@@ -252,19 +267,39 @@ async function checkReceiptSignedOut(r: PurchaseReceipt): Promise<ApiResult> {
  * 'credit' → the caller adds the coins now (the receipt is marked credited / removed);
  * 'reject' → nothing is added; 'defer' → the receipt stays queued uncredited (a later flush credits it).
  */
-export async function confirmPurchaseReceipt(r: Omit<PurchaseReceipt, 'addedAt' | 'attempts'>): Promise<PurchaseCreditDecision> {
-  const full: PurchaseReceipt = { ...r, credited: false, addedAt: Date.now(), attempts: 0 };
-  queuePurchaseReceipt(full);
-  const jwt = await accessToken();
-  const payload = { sku: r.sku, originalJson: r.originalJson, signature: r.signature };
-  const { status, body } = jwt ? await postWorker('/api/purchases/verify', payload) : await checkReceiptSignedOut(full);
-  const decision = purchaseCreditDecision(jwt ? 'verify' : 'check', status, body as { ok?: boolean; final?: boolean; valid?: boolean } | null);
-  if (decision === 'reject') removeReceipt(r.token);
-  else if (decision === 'credit') {
-    if (jwt) removeReceipt(r.token); // verified and recorded in the ledger
-    else updateReceipt(r.token, { credited: true }); // still verified for an account after sign-in
+/** Receipts a confirmPurchaseReceipt() call is answering right now (a concurrent flush skips them). */
+const confirmingTokens = new Set<string>();
+
+/**
+ * 'duplicate' = this purchase token is already known on this device (queued or being confirmed):
+ * nothing is added here; a queued uncredited receipt is credited by the flush, exactly once.
+ */
+export type ConfirmPurchaseDecision = PurchaseCreditDecision | 'duplicate';
+
+export async function confirmPurchaseReceipt(r: Omit<PurchaseReceipt, 'addedAt' | 'attempts'>): Promise<ConfirmPurchaseDecision> {
+  if (!r.token || !r.originalJson || !r.signature) return 'reject';
+  if (confirmingTokens.has(r.token) || readList<PurchaseReceipt>(RECEIPT_QUEUE_KEY).some((q) => q.token === r.token)) {
+    flushPurchaseReceipts().catch(() => {});
+    return 'duplicate';
   }
-  return decision;
+  confirmingTokens.add(r.token); // before queueing, so no flush can pick it up mid-flight
+  try {
+    // persisted BEFORE any network call: a paid (consumed) purchase survives a crash, kill or offline
+    const full: PurchaseReceipt = { ...r, credited: false, addedAt: Date.now(), attempts: 0 };
+    queuePurchaseReceipt(full);
+    const jwt = await accessToken();
+    const payload = { sku: r.sku, originalJson: r.originalJson, signature: r.signature };
+    const { status, body } = jwt ? await postWorker('/api/purchases/verify', payload) : await checkReceiptSignedOut(full);
+    const decision = purchaseCreditDecision(jwt ? 'verify' : 'check', status, body as { ok?: boolean; final?: boolean; valid?: boolean } | null);
+    if (decision === 'reject') removeReceipt(r.token);
+    else if (decision === 'credit') {
+      if (jwt && status === 200) removeReceipt(r.token); // verified and recorded in the ledger
+      else updateReceipt(r.token, { credited: true }); // signed out: still verified for an account after sign-in
+    }
+    return decision;
+  } finally {
+    confirmingTokens.delete(r.token);
+  }
 }
 
 let flushingReceipts: Promise<number> | null = null;
@@ -273,7 +308,10 @@ export function flushPurchaseReceipts(): Promise<number> {
   if (flushingReceipts) return flushingReceipts;
   flushingReceipts = (async () => {
     const signedIn = Boolean(await accessToken());
-    for (const r of [...readList<PurchaseReceipt>(RECEIPT_QUEUE_KEY)]) {
+    for (const snap of [...readList<PurchaseReceipt>(RECEIPT_QUEUE_KEY)]) {
+      if (confirmingTokens.has(snap.token)) continue; // being answered by confirmPurchaseReceipt()
+      const r = currentReceipt(snap.token); // fresh state: it may have been credited/removed meanwhile
+      if (!r) continue;
       if (!signedIn) {
         // signed out: only deferred purchases are checked (so their coins can be added)
         if (!isUncreditedReceipt(r)) continue;
@@ -377,10 +415,7 @@ export async function reportAdReward(placement: string, coins: number): Promise<
   if (!sb || !(await accessToken())) return 'offline';
   try {
     const { data, error } = await sb.rpc('zp_ad_reward', { p_placement: placement, p_nonce: randomId(), p_coins: coins });
-    if (error || !data) return 'offline';
-    const d = data as { ok?: boolean; allowed?: boolean };
-    if (d.ok && d.allowed === false) return 'denied';
-    return d.ok ? 'allowed' : 'offline';
+    return interpretAdRewardRpc(data, error);
   } catch {
     return 'offline';
   }
