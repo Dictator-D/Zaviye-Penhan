@@ -48,12 +48,22 @@ Build keys: `acv0` (≤ 1.2, no `acv` in the save), `acv1` (1.3.0 = vc4 and 1.3.
 apart), `vc<N>` (future APKs that send `X-ZP-Build`), `unknown` (RPCs without a build header). Strict = refuse a save with a
 high-severity detection (409 / 503), refuse rate-limited calls (429), refuse an impossibly fast `zp_play_finish`.
 
-### Myket server API (adapter, OFF)
+### Myket server API (balanced ENFORCE since 2026-12-10)
 
 `worker/src/security.ts` → `POST https://developer.myket.ir/api/partners/applications/{pkg}/purchases/products/{sku}/verify`
-with `X-Access-Token`. Needs Worker secret `MYKET_ACCESS_TOKEN` (Myket developer panel → access tokens / "توکن صحت‌سنجی")
-and `MYKET_API_MODE` = `shadow` (log mismatches) or `enforce` (a purchase Myket does not confirm is not credited; Myket
-unreachable → 503, the app retries). RSA receipt check, SKU → coins mapping (server only) and one-token-once stay as before.
+with `X-Access-Token` (5 s timeout). Worker secrets `MYKET_ACCESS_TOKEN` and `MYKET_API_MODE` (`off` | `shadow` | `enforce`).
+Balanced enforce (`interpretMyketApi` + `myketApiDecision`):
+
+* **Refused** (no coins, `400 {error:"not_purchased", final:true}`, same answer the app already handles for a bad receipt)
+  ONLY when Myket is definitive: `purchaseState != 0`, or 400/404 with a token/purchase `messageCode`
+  (`InvalidToken` — seen live for a made-up token —, `NotFound`, `PurchaseNotFound`, …). Logged as `myket_api_rejected`
+  (sev 3 → auto-flag + alert; auto-lock stays off) and flagged as a forged receipt (pack removed from the next upload).
+* **Fail open** (RSA-verified receipt credited as before) on network error / timeout, 5xx, 429, unexpected answers,
+  unknown codes, 404 without a code, and 401/403 (our token). Logged as `myket_api_unverified` without a user score
+  (user id only in the detail). 401/403 also calls `zp_srv_myket_alert` (migration 012) → urgent `purchase_failed`
+  admin alert (app + e-mail), throttled to one per 30 min.
+* Replay: one purchase token credits once (`zp_srv_record_purchase` → `token_used`). SKU → coins mapping is server only.
+* Roll back to log-only: set Worker secret `MYKET_API_MODE=shadow` (no redeploy needed).
 
 ## Admin API (`POST /api/panel/rpc`, Google JWT + allowlist + PIN session + audit log)
 

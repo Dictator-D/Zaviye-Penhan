@@ -119,22 +119,46 @@ export function myketApiMode(v: string | undefined, token: string | undefined): 
 export type MyketApiResult =
   | { state: 'purchased'; consumed: boolean; purchaseTime: number | null }
   | { state: 'not_purchased'; detail: string }
+  | { state: 'auth_error'; detail: string }
   | { state: 'unknown'; detail: string };
 
-/** Pure interpretation of the verify API answer (unit-tested). */
+/**
+ * Myket error codes that definitively mean "this purchase token is not a real purchase of this sku".
+ * Seen live: 400 {messageCode: "InvalidToken"} for a made-up purchase token with a valid access token.
+ * Anything about the ACCESS token / auth is never the player's fault (handled as auth_error).
+ */
+const MYKET_DEFINITIVE_CODE = /^(invalid[-_]?(purchase[-_]?)?token(id)?|(purchase|token|order)[-_]?not[-_]?found|not[-_]?found|invalid[-_]?purchase|purchase[-_]?not[-_]?exist(s)?|token[-_]?not[-_]?exist(s)?)$/i;
+const MYKET_AUTH_CODE = /access|auth|forbidden|permission|unauthori[sz]ed|credential/i;
+
+/**
+ * Pure interpretation of the verify API answer (unit-tested). Balanced:
+ *  - not_purchased ONLY for a definitive answer (purchaseState != 0, or 400/404 with a token/purchase messageCode);
+ *  - auth_error for 401/403 (our access token: never the player's fault);
+ *  - unknown for everything else (5xx, 429, unexpected shape/codes, a 404 without a known code = URL moved).
+ */
 export function interpretMyketApi(status: number, body: unknown): MyketApiResult {
   const b = (body && typeof body === 'object' ? body : {}) as Record<string, unknown>;
+  const code = typeof b.messageCode === 'string' ? b.messageCode.trim() : '';
   if (status === 200 && typeof b.purchaseState === 'number') {
     if (b.purchaseState === 0) {
       return { state: 'purchased', consumed: b.consumptionState === 1, purchaseTime: typeof b.purchaseTime === 'number' ? b.purchaseTime : null };
     }
     return { state: 'not_purchased', detail: `purchaseState_${b.purchaseState}` };
   }
-  // 404 / 400 with a message code = Myket does not know this token for this sku
-  if (status === 404 || (status === 400 && typeof b.messageCode === 'string')) {
-    return { state: 'not_purchased', detail: `http_${status}_${String(b.messageCode ?? '')}`.slice(0, 60) };
+  if (status === 401 || status === 403) return { state: 'auth_error', detail: `http_${status}_${code}`.slice(0, 60) };
+  if ((status === 400 || status === 404) && code && !MYKET_AUTH_CODE.test(code) && MYKET_DEFINITIVE_CODE.test(code)) {
+    return { state: 'not_purchased', detail: `http_${status}_${code}`.slice(0, 60) };
   }
-  return { state: 'unknown', detail: `http_${status}` };
+  if ((status === 400 || status === 404) && code && MYKET_AUTH_CODE.test(code)) {
+    return { state: 'auth_error', detail: `http_${status}_${code}`.slice(0, 60) };
+  }
+  return { state: 'unknown', detail: `http_${status}${code ? '_' + code : ''}`.slice(0, 60) };
+}
+
+export type MyketDecision = 'grant' | 'refuse';
+/** Balanced enforce: refuse ONLY a definitive "not purchased" in enforce mode; every other outcome fails open. */
+export function myketApiDecision(mode: MyketApiMode, r: MyketApiResult): MyketDecision {
+  return mode === 'enforce' && r.state === 'not_purchased' ? 'refuse' : 'grant';
 }
 
 export async function verifyWithMyketApi(

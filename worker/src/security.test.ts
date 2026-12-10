@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { interpretMyketApi, jwtClaims, lockAnswerFromRpc, myketApiMode, secRow, verifyWithMyketApi } from './security';
+import { interpretMyketApi, jwtClaims, lockAnswerFromRpc, myketApiDecision, myketApiMode, secRow, verifyWithMyketApi } from './security';
 import { DB_ACTIONS } from './admin';
 
 const UID = '33333333-3333-4333-8333-333333333333';
@@ -59,8 +59,21 @@ test('Myket API answer interpretation', () => {
   assert.deepEqual(interpretMyketApi(200, { purchaseState: 0, consumptionState: 1, purchaseTime: 5 }), { state: 'purchased', consumed: true, purchaseTime: 5 });
   assert.equal(interpretMyketApi(200, { purchaseState: 1 }).state, 'not_purchased');
   assert.equal(interpretMyketApi(404, { messageCode: 'NotFound' }).state, 'not_purchased');
+  assert.equal(interpretMyketApi(400, { code: 400, messageCode: 'InvalidToken' }).state, 'not_purchased'); // seen live
+  assert.equal(interpretMyketApi(400, { messageCode: 'PurchaseNotFound' }).state, 'not_purchased');
   assert.equal(interpretMyketApi(500, { code: 500, messageCode: 'InternalError' }).state, 'unknown');
-  assert.equal(interpretMyketApi(401, null).state, 'unknown'); // bad token = our config problem, never the player's
+  assert.equal(interpretMyketApi(502, null).state, 'unknown');
+  assert.equal(interpretMyketApi(429, { messageCode: 'TooManyRequests' }).state, 'unknown');
+  // bad access token = our config problem, never the player's
+  assert.equal(interpretMyketApi(401, null).state, 'auth_error');
+  assert.equal(interpretMyketApi(403, { messageCode: 'Forbidden' }).state, 'auth_error');
+  assert.equal(interpretMyketApi(400, { messageCode: 'InvalidAccessToken' }).state, 'auth_error');
+  // not definitive: unknown codes, 404 without a code (URL moved), 200 with an unexpected shape
+  assert.equal(interpretMyketApi(400, { messageCode: 'InvalidPackageName' }).state, 'unknown');
+  assert.equal(interpretMyketApi(400, { messageCode: 'ValidationError' }).state, 'unknown');
+  assert.equal(interpretMyketApi(400, null).state, 'unknown');
+  assert.equal(interpretMyketApi(404, '<html>').state, 'unknown');
+  assert.equal(interpretMyketApi(200, { ok: true }).state, 'unknown');
 });
 
 test('Myket API request: URL, header, body; network error = unknown', async () => {
@@ -82,4 +95,29 @@ test('admin panel exposes the anti-tamper actions', () => {
   for (const a of ['sec_feed', 'sec_flags', 'sec_flag_review', 'sec_config_get', 'sec_config_set', 'user_security', 'user_lock', 'user_kick', 'user_hardblock', 'user_unlock']) {
     assert.equal(DB_ACTIONS.has(a), true, a);
   }
+});
+
+test('Myket API balanced enforce: refuse only a definitive not_purchased, everything else fails open', () => {
+  const np = interpretMyketApi(400, { messageCode: 'InvalidToken' });
+  assert.equal(myketApiDecision('enforce', np), 'refuse');
+  assert.equal(myketApiDecision('shadow', np), 'grant');
+  assert.equal(myketApiDecision('off', np), 'grant');
+  assert.equal(myketApiDecision('enforce', interpretMyketApi(200, { purchaseState: 1 })), 'refuse');
+  for (const r of [
+    interpretMyketApi(200, { purchaseState: 0, consumptionState: 1 }),
+    interpretMyketApi(500, null), interpretMyketApi(503, null), interpretMyketApi(429, null),
+    interpretMyketApi(401, null), interpretMyketApi(403, null), interpretMyketApi(404, null),
+    interpretMyketApi(400, { messageCode: 'SomethingNew' }),
+    { state: 'unknown' as const, detail: 'network' },
+  ]) assert.equal(myketApiDecision('enforce', r), 'grant', JSON.stringify(r));
+});
+
+test('Myket API request: timeout aborts quickly and fails open', async () => {
+  const hang = ((_u: string, init: RequestInit) =>
+    new Promise<Response>((_res, rej) => init.signal?.addEventListener('abort', () => rej(new Error('aborted'))))) as unknown as typeof fetch;
+  const t0 = Date.now();
+  const r = await verifyWithMyketApi('pkg', 'coins_500', 'tok', 'acc', hang, 50);
+  assert.equal(r.state, 'unknown');
+  assert.ok(Date.now() - t0 < 2000);
+  assert.equal(myketApiDecision('enforce', r), 'grant');
 });

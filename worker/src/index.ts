@@ -42,6 +42,7 @@ import { handlePanel } from './admin';
 import {
   type SecRow,
   lockAnswerFromRpc,
+  myketApiDecision,
   myketApiMode,
   postSecRows,
   secRow,
@@ -104,7 +105,7 @@ const MODEL_THINKING: Record<string, Record<string, unknown> | undefined> = {
   'gemini-3-flash-preview': { thinkingLevel: 'minimal' },
 };
 const SUPABASE_URL = 'https://upfacxrhhpjevcreuwft.supabase.co';
-const API_REVISION = '2026-12-10-anti-tamper';
+const API_REVISION = '2026-12-10-myket-enforce';
 
 const PBKDF2_ITERATIONS = 100_000; // Workers WebCrypto maximum
 const TOKEN_TTL_SEC = 60 * 60 * 24 * 180; // 180 days
@@ -1531,19 +1532,30 @@ async function handlePurchaseVerify(req: Request, env: Env, ctx: ExecutionContex
     else secLog(env, ctx, secRow(req, 'purchase_rejected', '/api/purchases/verify', g.jwt, { sku, error: checked.error }, userId));
     return json({ ok: false, error: checked.error, final: true }, 400);
   }
-  // Optional server-to-server check with Myket (MYKET_API_MODE + MYKET_ACCESS_TOKEN; off by default)
+  // Server-to-server check with Myket (MYKET_API_MODE + MYKET_ACCESS_TOKEN). Balanced enforce: a purchase is refused
+  // ONLY when Myket definitively says it is not a real purchase; Myket down / slow / 5xx / 429 / 401-403 fails open
+  // (the RSA-verified receipt is credited as before). Replay protection stays in zp_srv_record_purchase (token_used).
   const apiMode = myketApiMode(env.MYKET_API_MODE, env.MYKET_ACCESS_TOKEN);
   if (apiMode !== 'off') {
     const api = await verifyWithMyketApi(MYKET_PACKAGE_NAME, sku, checked.data.purchaseToken, env.MYKET_ACCESS_TOKEN!);
     if (api.state === 'not_purchased') {
       secLog(env, ctx, secRow(req, 'myket_api_rejected', '/api/purchases/verify', g.jwt, { sku, detail: api.detail, mode: apiMode }, userId));
-      if (apiMode === 'enforce') {
+      if (myketApiDecision(apiMode, api) === 'refuse') {
         await flagForgedReceipt(env, userId, sku, 'myket_api', b.originalJson, b.signature);
         return json({ ok: false, error: 'not_purchased', final: true }, 400);
       }
-    } else if (api.state === 'unknown') {
-      secLog(env, ctx, secRow(req, 'myket_api_unverified', '/api/purchases/verify', g.jwt, { sku, detail: api.detail, mode: apiMode }, userId));
-      if (apiMode === 'enforce') return json({ ok: false, error: 'unavailable' }, 503); // app keeps the receipt and retries
+    } else if (api.state === 'unknown' || api.state === 'auth_error') {
+      // not the player's fault: logged without a user score (user id only in the detail), purchase continues
+      const row = secRow(req, 'myket_api_unverified', '/api/purchases/verify', g.jwt, { sku, detail: api.detail, mode: apiMode, user: userId, failOpen: true });
+      if (row) row.userId = null;
+      secLog(env, ctx, row);
+      if (api.state === 'auth_error') {
+        ctx.waitUntil(
+          supabaseServiceRpc(env, 'zp_srv_myket_alert', { p_token: env.ADMIN_TOKEN, p_detail: api.detail, p_user: userId })
+            .then(() => undefined)
+            .catch(() => undefined)
+        );
+      }
     }
   }
   const r = await rpcJson(
