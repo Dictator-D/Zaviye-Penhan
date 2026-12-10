@@ -665,7 +665,6 @@ async function handleInterrogate(req: Request, env: Env, ctx: ExecutionContext):
         contents: [{ role: 'user', parts: [{ text: prompt }] }],
         generationConfig: {
           temperature: 0,
-          maxOutputTokens: 40,
           responseMimeType: 'application/json',
           responseSchema: {
             type: 'OBJECT',
