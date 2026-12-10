@@ -83,6 +83,26 @@ Release signing certificate (v1.3.1 APK, v2 block): `1b93128fb12b1f66f1097ca273b
 Live test: 31/31 checks (throwaway users, deleted). Coins from the chest / wheel / static promo codes are still
 granted on the phone with no server call in the shipped APKs; the 1000/day balance budget (006) remains their bound.
 
+## Server daily chest + lucky wheel (migration 014, live 2026-12-10, used by APK 1.3.2 / versionCode 6)
+
+`public.zp_claim_daily_chest(p_key, p_day)` and `public.zp_spin_wheel(p_key, p_mode)` (signed-in players, sec gate route
+`reward`). The **server picks the prize** (same 12 slices / weights as `src/logic/luckyWheel.ts`, chest cycle
+20/30/40/50/60/80/150) and enforces cooldowns on **server time**:
+
+| Claim | Rule | Coins credited to `coin_ledger` (outside the 1000/day budget) |
+|---|---|---|
+| chest | once per Tehran day; server keeps the 7-day cycle (client `p_day` only seeds the very first server claim) | always |
+| wheel `free` | one per 6 h → else `{ok:false, error:'cooldown', next_free_at}` | always |
+| wheel `video_bonus` | one per free-spin window (`bonus_used`) | up to the ad cap (6/day) |
+| wheel `ticket` | allowed | first 5 per day |
+| wheel `coins` | allowed (≤ 60/day) | never (paid from the balance; no slice is worth more than 150) |
+
+Idempotent per `p_key` (duplicate returns the stored result). Log: `zp_private.reward_claims`; refusals →
+`ac:reward_refused` in the feed. Old APKs never call these and keep working under the 006 budget + 013 caps.
+The 1.3.2 app calls them only when signed in and online (4 s timeout); offline / signed-out / errors fall back to
+the local chest and wheel, whose coins are bounded by the save guard as before.
+Kill switch `reward_config.srv_rewards.enabled=false` (app falls back to local). Rollback `014_rollback.sql`.
+
 ## Admin API (`POST /api/panel/rpc`, Google JWT + allowlist + PIN session + audit log)
 
 | action | args |
