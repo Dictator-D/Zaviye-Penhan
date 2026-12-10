@@ -65,6 +65,24 @@ Balanced enforce (`interpretMyketApi` + `myketApiDecision`):
 * Replay: one purchase token credits once (`zp_srv_record_purchase` → `token_used`). SKU → coins mapping is server only.
 * Roll back to log-only: set Worker secret `MYKET_API_MODE=shadow` (no redeploy needed).
 
+## Server authority for the economy (migration 013, live 2026-12-10, no new APK)
+
+Trigger `game_saves_b_econ` runs between `game_saves_a_sec` and `game_saves_guard`. Everything clamps / refuses a reward and
+logs; nothing locks and no save is refused. Kill switch `reward_config.security.econ.enabled=false`; rollback `013_rollback.sql`.
+
+| Rule | Effect | Event |
+|---|---|---|
+| Impossible solve rate (≥ 3 new cases < 45 s each) | progress kept, **no per-case coins** in the balance budget | `ac:solve_credit_withheld` |
+| Client clock > 2 h ahead (`save_data.updatedAt`) or daily chest reset > 26 h ahead | that day's gameplay budget for those saves capped at 300 coins (server Tehran day) | `clock_skew_ahead`, `chest_clock_ahead` |
+| Vouchers / wheel tickets / hearts in the cloud save | growth ≤ daily allowance (15 / 3 per day, banked 3 days) + what the save's coin drop could buy; hearts 0..5; first save: vouchers ≤ 300, tickets ≤ 100 | `consumables_clamped` |
+| Coin-bearing rewarded ads < 8 s apart (server time) | refused (`allowed:false`) | `ac:ad_too_fast` |
+| Gift codes: failed tries per hashed IP (60/h) / install id (12/h); 6-char invite guesses count toward 8 fails/h per account | `rate_limited` | `gift_bruteforce` |
+| `zp_report_integrity(p_report)` (future APK): signing-cert SHA-256 vs `security.integrity.certs`, root / emulator / Frida / debugger / hook flags | **flag only** (score), stored in `zp_private.integrity_reports` | `client_modded_apk`, `client_frida`, `client_root`, … |
+
+Release signing certificate (v1.3.1 APK, v2 block): `1b93128fb12b1f66f1097ca273be3e2a44794acdfdbc811669ec3d792ed8e5d1`.
+Live test: 31/31 checks (throwaway users, deleted). Coins from the chest / wheel / static promo codes are still
+granted on the phone with no server call in the shipped APKs; the 1000/day balance budget (006) remains their bound.
+
 ## Admin API (`POST /api/panel/rpc`, Google JWT + allowlist + PIN session + audit log)
 
 | action | args |
