@@ -47,7 +47,7 @@ import {
   secRow,
   verifyWithMyketApi,
 } from './security';
-import { type OutboundItem, alertText, smsProvider, smsRequest, smsText } from './alerts';
+import { type AlertItem, alertEmail, sendResend } from './alerts';
 
 interface RateLimiter {
   limit(opts: { key: string }): Promise<{ success: boolean }>;
@@ -78,10 +78,8 @@ export interface Env {
   MYKET_ACCESS_TOKEN?: string;
   /** off | shadow (log mismatches only) | enforce (a purchase Myket does not confirm is not credited). Default off. */
   MYKET_API_MODE?: string;
-  /** Outbound admin SMS (off unless set AND enabled in the admin app): kavenegar | ippanel | smsir */
-  SMS_PROVIDER?: string;
-  SMS_API_KEY?: string;
-  SMS_SENDER?: string;
+  /** Resend API key (free tier) for admin alert e-mails; unset = no e-mail. */
+  RESEND_API_KEY?: string;
 }
 
 /**
@@ -1750,38 +1748,22 @@ async function logServerError(req: Request, res: Response, env: Env, pathname: s
   }).catch(() => undefined);
 }
 
-/** Cron (every 5 min): send claimed admin alerts to Telegram / SMS — only when enabled in the admin app. */
-async function sendOutboundAlerts(env: Env): Promise<void> {
-  if (!env.SUPABASE_SECRET_KEY || !env.ADMIN_TOKEN) return;
-  const r = await rpcJson(await supabaseServiceRpc(env, 'zp_srv_alerts_outbound', { p_token: env.ADMIN_TOKEN }));
-  const items = (r?.items as OutboundItem[] | undefined) ?? [];
-  if (!r || r.enabled !== true || items.length === 0) return;
-  let status = 'skipped:no_channel';
-  if (r.channel === 'telegram' && env.TELEGRAM_BOT_TOKEN && typeof r.telegramChatId === 'string' && r.telegramChatId) {
-    let ok = 0;
-    for (const it of items) {
-      const t = await telegramApi(env, 'sendMessage', { chat_id: r.telegramChatId, text: alertText(it), disable_web_page_preview: true });
-      if (t?.ok) ok++;
-    }
-    status = ok === items.length ? 'sent:telegram' : `partial:telegram:${ok}`;
-  } else if (r.channel === 'sms') {
-    const prov = smsProvider(env.SMS_PROVIDER);
-    const req = prov ? smsRequest(prov, env.SMS_API_KEY ?? '', env.SMS_SENDER ?? '', String(r.smsTo ?? ''), smsText(items)) : null;
-    if (req) {
-      try {
-        const res = await fetch(req.url, req.init);
-        status = res.ok ? `sent:sms:${prov}` : `failed:sms:${res.status}`;
-      } catch {
-        status = 'failed:sms:network';
-      }
-    } else status = 'skipped:sms_unconfigured';
-  }
-  await supabaseServiceRpc(env, 'zp_srv_alerts_mark', { p_token: env.ADMIN_TOKEN, p_ids: items.map((i) => i.id), p_status: status });
+/** Cron (every 5 min): e-mail the batch SQL decided is due (digest ≤ every 15 min, urgent ones sooner, daily cap). */
+async function sendAlertEmails(env: Env): Promise<void> {
+  if (!env.SUPABASE_SECRET_KEY || !env.ADMIN_TOKEN || !env.RESEND_API_KEY) return;
+  const r = await rpcJson(await supabaseServiceRpc(env, 'zp_srv_alerts_email', { p_token: env.ADMIN_TOKEN }));
+  const items = (r?.items as AlertItem[] | undefined) ?? [];
+  if (!r || r.send !== true || items.length === 0 || typeof r.to !== 'string') return;
+  const mail = alertEmail(items, r.mode === 'urgent' ? 'urgent' : 'digest', typeof r.unreadTotal === 'number' ? r.unreadTotal : undefined);
+  const sent = await sendResend(env.RESEND_API_KEY, r.to, mail);
+  await supabaseServiceRpc(env, 'zp_srv_alerts_mark', {
+    p_token: env.ADMIN_TOKEN, p_ids: items.map((i) => i.id), p_status: sent.ok ? 'sent:email' : `failed:email:${sent.status}`,
+  });
 }
 
 export default {
   async scheduled(_event: unknown, env: Env, ctx: ExecutionContext): Promise<void> {
-    ctx.waitUntil(sendOutboundAlerts(env).catch(() => undefined));
+    ctx.waitUntil(sendAlertEmails(env).catch(() => undefined));
   },
   async fetch(req: Request, env: Env, ctx: ExecutionContext): Promise<Response> {
     const res = await router.fetch(req, env, ctx);

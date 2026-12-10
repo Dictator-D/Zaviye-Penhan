@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { alertText, normaliseIrMobile, smsProvider, smsRequest, smsText } from './alerts';
+import { ALERT_FROM, alertEmail, sendResend } from './alerts';
 import { ALERT_TOKEN_TTL_SEC, DB_ACTIONS, WORKER_ACTIONS, handlePanel, pingPreview, signAlertToken, signSession, verifyAlertToken, type PanelDeps } from './admin';
 
 const SECRET = 'test-token-secret-0123456789';
@@ -52,18 +52,22 @@ test('broadcast + alerts actions are routed', () => {
   assert.equal(pingPreview('فصل دوم'), 'فصل دوم منتظر کارآگاه است. بیا حلش کن.');
 });
 
-test('outbound alert text + SMS adapters (pure)', () => {
-  assert.match(alertText({ id: 1, kind: 'purchase', severity: 3, title: 'T', body: 'B' }), /🔴 زاویه پنهان — T\nB/);
-  assert.equal(smsText([{ id: 1, kind: 'x', severity: 2, title: 'A' }, { id: 2, kind: 'x', severity: 2, title: 'B' }]).startsWith('زاویه پنهان: 2 هشدار'), true);
-  assert.equal(normaliseIrMobile('+989121234567'), '09121234567');
-  assert.equal(normaliseIrMobile('0912123'), null);
-  assert.equal(smsProvider('kavenegar'), 'kavenegar');
-  assert.equal(smsProvider('twilio'), null);
-  const k = smsRequest('kavenegar', 'KEY', '1000', '09121234567', 'hi');
-  assert.equal(k?.url, 'https://api.kavenegar.com/v1/KEY/sms/send.json');
-  const i = smsRequest('ippanel', 'KEY', '+983000', '09121234567', 'hi');
-  assert.equal((i?.init.headers as Record<string, string>).apikey, 'KEY');
-  const s = smsRequest('smsir', 'KEY', '3000', '09121234567', 'hi');
-  assert.deepEqual(JSON.parse(String(s?.init.body)), { lineNumber: 3000, messageText: 'hi', mobiles: ['09121234567'] });
-  assert.equal(smsRequest('smsir', '', '3000', '09121234567', 'hi'), null);
+test('alert e-mail: subject/body, HTML escaped, Resend request', async () => {
+  const one = alertEmail([{ id: 1, kind: 'purchase', severity: 2, title: 'خرید تأیید شد', body: 'a@b <x>' }], 'digest', 3);
+  assert.equal(one.subject, 'زاویه پنهان: خرید تأیید شد');
+  assert.match(one.html, /a@b &lt;x&gt;/);
+  assert.match(one.text, /نخوانده در پنل: 3/);
+  const many = alertEmail([{ id: 1, kind: 'lock', severity: 3, title: 'L' }, { id: 2, kind: 'signup', severity: 1, title: 'S' }], 'urgent');
+  assert.equal(many.subject, '🔴 زاویه پنهان: 2 هشدار (1 مهم)');
+  let seen: { url: string; init: RequestInit } | null = null;
+  const fake = (async (url: string, init: RequestInit) => { seen = { url, init }; return new Response('{"id":"x"}', { status: 200 }); }) as unknown as typeof fetch;
+  const r = await sendResend('re_test', 'hh@example.com', one, fake);
+  assert.equal(r.ok, true);
+  assert.equal(seen!.url, 'https://api.resend.com/emails');
+  assert.equal((seen!.init.headers as Record<string, string>).Authorization, 'Bearer re_test');
+  const body = JSON.parse(String(seen!.init.body));
+  assert.equal(body.from, ALERT_FROM);
+  assert.deepEqual(body.to, ['hh@example.com']);
+  const boom = (async () => { throw new Error('net'); }) as unknown as typeof fetch;
+  assert.deepEqual(await sendResend('k', 't@x.io', one, boom), { ok: false, status: 0 });
 });
