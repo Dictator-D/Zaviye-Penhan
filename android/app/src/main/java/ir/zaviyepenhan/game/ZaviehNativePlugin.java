@@ -85,6 +85,7 @@ public class ZaviehNativePlugin extends Plugin {
         ret.put("interstitialConfigured", has(BuildConfig.TAPSELL_APP_KEY) && has(BuildConfig.TAPSELL_INTERSTITIAL_ZONE_ID));
         ret.put("billingConfigured", has(BuildConfig.MYKET_RSA_PUBLIC_KEY));
         ret.put("versionName", BuildConfig.VERSION_NAME);
+        ret.put("versionCode", BuildConfig.VERSION_CODE);
         call.resolve(ret);
     }
 

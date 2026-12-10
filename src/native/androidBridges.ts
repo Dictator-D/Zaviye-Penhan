@@ -177,6 +177,17 @@ export async function getNativeAppVersion(): Promise<string> {
   }
 }
 
+/** Native versionCode (0 on the web / older shells). */
+export async function getNativeVersionCode(): Promise<number> {
+  if (!Capacitor.isNativePlatform()) return 0;
+  try {
+    const cfg = (await ZaviehNative.getConfig()) as { versionCode?: number };
+    return Number(cfg?.versionCode) || 0;
+  } catch {
+    return 0;
+  }
+}
+
 /**
  * Force-update button: opens Myket on the game's page (myket:// intent, then the https page).
  * Web / older shells: falls back to opening the https URL.

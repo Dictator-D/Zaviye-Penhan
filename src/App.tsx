@@ -134,7 +134,19 @@ import { InboxBell, InboxPanel, InboxPreview } from './components/NotificationIn
 import { LuckyWheelModal, type WheelSpinMode } from './components/LuckyWheelModal';
 import { AccountModal } from './components/AccountModal';
 import { SaveRewardHintBanner } from './components/SaveRewardHintBanner';
-import { getSupabase } from './services/supabaseClient';
+import { getSupabase, setClientContext } from './services/supabaseClient';
+import { notePlayActivity, notePlaySolved } from './services/playSession';
+import { getNativeVersionCode } from './native/androidBridges';
+import { getDeviceId } from './services/cloudAccount';
+
+// anti-tamper context (versionCode + install id) for every Supabase call; best effort, before first sync
+let playCtx: { device: string; build: number } = { device: '', build: 0 };
+Promise.all([getNativeVersionCode(), getDeviceId()])
+  .then(([build, device]) => {
+    playCtx = { device, build };
+    setClientContext(build || null, device || null);
+  })
+  .catch(() => {});
 import {
   CelebrationModal,
   type CelebrationModalConfig,
@@ -1288,6 +1300,7 @@ export default function App() {
     source: 'gemini' | 'offline',
     meta?: RecordQuestionMeta
   ) => {
+    notePlayActivity(caseId, playCtx.device, playCtx.build || undefined);
     const caseObj = allCases.find((c) => c.id === caseId);
     if (!caseObj) return;
 
@@ -1361,6 +1374,7 @@ export default function App() {
   };
 
   const handleRecordWrongVerdict = (caseId: number, attempt: string, feedback: string) => {
+    notePlayActivity(caseId, playCtx.device, playCtx.build || undefined);
     setState((prev) => {
       const nextHearts = Math.max(0, prev.hearts - 1);
       const current = prev.cases[caseId] ?? createInitialCaseProgress(caseId);
@@ -1394,6 +1408,7 @@ export default function App() {
     const current = state.cases[caseId] ?? createInitialCaseProgress(caseId);
     const wrongAttempts = current.wrongAttempts ?? 0;
     const cluesUsed = current.unlockedClues.length;
+    if (!current.solved) notePlaySolved(caseId, current.questionsUsed);
 
     const rewards = calculateCaseRewards(
       caseObj,
