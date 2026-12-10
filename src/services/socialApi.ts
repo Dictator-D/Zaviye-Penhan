@@ -27,7 +27,7 @@ function online(): boolean {
   }
 }
 
-async function call(fn: string, args: Record<string, unknown> = {}): Promise<RpcAnswer> {
+export async function call(fn: string, args: Record<string, unknown> = {}): Promise<RpcAnswer> {
   const sb = getSupabase();
   if (!sb) return { ok: false, error: 'unavailable' };
   if (!online()) return { ok: false, error: 'offline' };

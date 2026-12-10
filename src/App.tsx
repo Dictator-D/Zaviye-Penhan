@@ -174,6 +174,7 @@ function safeLocalGet(key: string): string | null {
 }
 import { getProfile, pullProfile, setNameChargeHandler, syncProfile } from './services/profileStore';
 import { OnboardingModal } from './components/OnboardingModal';
+import { clearCachedClubs } from './services/clubsApi';
 import {
   ONBOARDING_KEY,
   initialOnboardingStep,
@@ -1508,6 +1509,7 @@ export default function App() {
   const handleLogoutAccount = () => {
     logoutCloudAccount().catch(() => {});
     clearCachedSocial();
+    clearCachedClubs();
     setPlayerNo(null);
     setSocialOpen(false);
     clearSpendQueue();

@@ -54,6 +54,7 @@ import { PlayerAvatar } from './avatars/PlayerAvatar';
 import { CheckIcon, CloseIcon, CopyIcon } from './icons/DetectiveIcons';
 import { useAndroidBack } from './useAndroidBack';
 import { PlayerProfileSheet } from './PlayerProfileSheet';
+import { ClubsPanel } from './ClubsPanel';
 
 interface SocialModalProps {
   state: PlayerState;
@@ -64,7 +65,7 @@ interface SocialModalProps {
   onCoopSolved: () => void;
   onClose: () => void;
   /** 1.3.3 part 3: which section opens first (home «اتاق بازی» → room) */
-  initialTab?: 'friends' | 'room';
+  initialTab?: 'friends' | 'room' | 'clubs';
 }
 
 const VERDICT_FA: Record<VerdictType, string> = { yes: 'بله', no: 'نه', close: 'نزدیکی', irrelevant: 'بی‌ربط' };
@@ -137,7 +138,7 @@ export const SocialModal: React.FC<SocialModalProps> = ({
     };
   }, []);
 
-  const [tab, setTab] = useState<'friends' | 'room'>(initialTab);
+  const [tab, setTab] = useState<'friends' | 'room' | 'clubs'>(initialTab);
   // 1.3.3 part 3: another player's profile (by id, or tapping a friend / request / member)
   const [viewingNo, setViewingNo] = useState<string | null>(null);
   overlayOpenRef.current = viewingNo !== null;
@@ -548,12 +549,12 @@ export const SocialModal: React.FC<SocialModalProps> = ({
         transition={{ type: 'spring', stiffness: 350, damping: 32 }}
         role="dialog"
         aria-modal="true"
-        aria-label="دوستان و اتاق بازی"
+        aria-label="دوستان، اتاق بازی و باشگاه"
         className="max-h-[88%] flex flex-col rounded-t-[28px] bg-[#151D2E] border-t border-[#2E4062] shadow-[0_-16px_40px_rgba(3,6,14,0.88)] overflow-hidden"
       >
         <div className="w-10 h-1 rounded-full bg-[#334155] mx-auto mt-3 shrink-0" aria-hidden="true" />
         <div className="px-5 pt-3 pb-3.5 border-b border-[#263450] flex items-center justify-between gap-2">
-          <h2 className="text-base font-black text-[#F8FAFC] leading-snug">دوستان و اتاق بازی</h2>
+          <h2 className="text-base font-black text-[#F8FAFC] leading-snug">دوستان، اتاق بازی و باشگاه</h2>
           <button
             type="button"
             onClick={() => {
@@ -613,8 +614,8 @@ export const SocialModal: React.FC<SocialModalProps> = ({
               )}
 
               {/* tabs */}
-              <div className="grid grid-cols-2 gap-2 rounded-[16px] bg-[#0B101B] border border-[#263450] p-1">
-                {(['friends', 'room'] as const).map((t) => (
+              <div className="grid grid-cols-3 gap-1.5 rounded-[16px] bg-[#0B101B] border border-[#263450] p-1">
+                {(['friends', 'room', 'clubs'] as const).map((t) => (
                   <button
                     key={t}
                     type="button"
@@ -629,12 +630,16 @@ export const SocialModal: React.FC<SocialModalProps> = ({
                   >
                     {t === 'friends'
                       ? `دوستان${social.incoming.length ? ` (${toPersianDigits(social.incoming.length)})` : ''}`
-                      : `اتاق بازی${room ? ' •' : ''}`}
+                      : t === 'room'
+                        ? `اتاق بازی${room ? ' •' : ''}`
+                        : 'باشگاه'}
                   </button>
                 ))}
               </div>
 
-              {tab === 'friends' ? (
+              {tab === 'clubs' ? (
+                <ClubsPanel onOpenProfile={openProfile} copyText={copyText} />
+              ) : tab === 'friends' ? (
                 <>
                   {/* invite by id */}
                   <form
