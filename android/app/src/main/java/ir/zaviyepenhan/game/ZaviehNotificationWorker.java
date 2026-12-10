@@ -87,10 +87,11 @@ public class ZaviehNotificationWorker extends Worker {
                     .setRequiredNetworkType(NetworkType.CONNECTED)
                     .build();
             PeriodicWorkRequest req = new PeriodicWorkRequest.Builder(
-                    ZaviehNotificationWorker.class, 12, TimeUnit.HOURS)
+                    ZaviehNotificationWorker.class, 4, TimeUnit.HOURS)
                     .setConstraints(constraints)
                     .build();
-            WorkManager.getInstance(c).enqueueUniquePeriodicWork(WORK_NAME, ExistingPeriodicWorkPolicy.KEEP, req);
+            // UPDATE: players upgrading from the 12 h schedule move to 4 h (admin broadcasts)
+            WorkManager.getInstance(c).enqueueUniquePeriodicWork(WORK_NAME, ExistingPeriodicWorkPolicy.UPDATE, req);
         } catch (Throwable ignored) {
         }
     }
@@ -138,7 +139,81 @@ public class ZaviehNotificationWorker extends Worker {
             // active_midway within 48h: stay silent.
         } catch (Throwable ignored) {
         }
+        try {
+            pollBroadcasts(c, p);
+        } catch (Throwable ignored) {
+        }
         return Result.success();
+    }
+
+    /**
+     * Admin broadcasts (Supabase notifications with user_id = null) via the Worker's public feed
+     * GET /api/notifications/broadcast?since=&since_id= — every player, signed in or not. The first run only
+     * stores the cursor (no replay of old messages); afterwards each new message becomes a system notification.
+     */
+    private void pollBroadcasts(Context c, SharedPreferences p) throws Exception {
+        String base = BuildConfig.CONTENT_VERSION_URL.replace("/api/content/version", "/api/notifications/broadcast");
+        boolean first = !p.contains("bc_since_id");
+        String since = p.getString("bc_since", "");
+        long sinceId = p.getLong("bc_since_id", 0);
+        long now = System.currentTimeMillis();
+        int shown = 0;
+        java.util.List<String[]> fresh = new java.util.ArrayList<>();
+        for (int page = 0; page < 6; page++) {
+            String url = base + "?since_id=" + sinceId + (since.isEmpty() ? "" : "&since=" + java.net.URLEncoder.encode(since, "UTF-8"));
+            JSONObject j = fetchJson(url);
+            if (j == null) return;
+            org.json.JSONArray items = j.optJSONArray("items");
+            if (items != null) {
+                for (int i = 0; i < items.length(); i++) {
+                    JSONObject it = items.getJSONObject(i);
+                    if (!it.optBoolean("broadcast", false) || it.optBoolean("deleted", false)) continue;
+                    long created = parseIso(it.optString("created_at", ""));
+                    if (created > 0 && now - created > 3L * 24 * 60 * 60 * 1000) continue;
+                    fresh.add(new String[] { String.valueOf(it.optLong("id")), it.optString("title", ""), it.optString("body", "") });
+                }
+            }
+            String ns = j.optString("next_since", "");
+            if (ns != null && !ns.isEmpty() && !"null".equals(ns)) since = ns;
+            sinceId = j.optLong("next_since_id", sinceId);
+            if (!j.optBoolean("has_more", false)) break;
+        }
+        p.edit().putString("bc_since", since).putLong("bc_since_id", sinceId).apply();
+        if (first) return;
+        for (int i = 0; i < fresh.size() && shown < 3; i++, shown++) {
+            String[] f = fresh.get(i);
+            int id = 2000 + (int) (Long.parseLong(f[0]) % 1000);
+            notify(c, id, f[1].isEmpty() ? "زاویه پنهان" : f[1], f[2].isEmpty() ? "یک پیام تازه در صندوق پیام بازی داری." : f[2]);
+        }
+    }
+
+    private static long parseIso(String s) {
+        try {
+            if (Build.VERSION.SDK_INT >= 26) return java.time.OffsetDateTime.parse(s).toInstant().toEpochMilli();
+        } catch (Throwable ignored) {
+        }
+        return 0;
+    }
+
+    private JSONObject fetchJson(String url) {
+        HttpURLConnection conn = null;
+        try {
+            conn = (HttpURLConnection) new URL(url).openConnection();
+            conn.setConnectTimeout(8000);
+            conn.setReadTimeout(8000);
+            conn.setRequestProperty("Accept", "application/json");
+            if (conn.getResponseCode() != 200) return null;
+            StringBuilder sb = new StringBuilder();
+            try (BufferedReader r = new BufferedReader(new InputStreamReader(conn.getInputStream(), "UTF-8"))) {
+                String line;
+                while ((line = r.readLine()) != null) sb.append(line);
+            }
+            return new JSONObject(sb.toString());
+        } catch (Throwable t) {
+            return null;
+        } finally {
+            if (conn != null) conn.disconnect();
+        }
     }
 
     private JSONObject fetchContentVersion() {
