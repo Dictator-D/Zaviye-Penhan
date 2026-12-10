@@ -32,6 +32,8 @@ import {
   TreasureChestIcon,
 } from './icons/DetectiveIcons';
 import { FocusBulbCapsule } from './TactileUI';
+import { PlayerAvatar } from './avatars/PlayerAvatar';
+import { useLocalProfile } from '../services/profileStore';
 import { soundEngine } from '../audio/soundEngine';
 import { testAiConnection } from '../services/aiClient';
 import {
@@ -213,6 +215,8 @@ interface ProfileSettingsModalProps {
   onOpenTutorial: () => void;
   onOpenSettings: () => void;
   onResetProgress: () => void;
+  /** 1.3.3: opens «پروفایل من» (username + avatar) */
+  onEditProfile?: () => void;
   onClose: () => void;
 }
 
@@ -241,8 +245,10 @@ export const ProfileSettingsModal: React.FC<ProfileSettingsModalProps> = ({
   onOpenTutorial,
   onOpenSettings,
   onResetProgress,
+  onEditProfile,
   onClose,
 }) => {
+  const profile = useLocalProfile();
   const [testing, setTesting] = useState(false);
   const [testResult, setTestResult] = useState<{ ok: boolean; message: string } | null>(null);
   const [confirmReset, setConfirmReset] = useState(false);
@@ -301,8 +307,34 @@ export const ProfileSettingsModal: React.FC<ProfileSettingsModalProps> = ({
           {/* Detective Profile Stats Card */}
           <div className="rounded-[20px] bg-[#1D273D] border border-[#263450] p-4 space-y-3.5">
             <div className="flex items-center gap-3">
-              <DetectiveAvatarIcon size={50} />
+              <button
+                type="button"
+                data-testid="profile-avatar-edit"
+                aria-label="ویرایش پروفایل من"
+                onClick={() => {
+                  soundEngine.playClick();
+                  onEditProfile?.();
+                }}
+                className="relative w-[50px] h-[50px] rounded-full shrink-0 cursor-pointer active:scale-95 transition-transform"
+              >
+                <span className="block w-[50px] h-[50px] rounded-full overflow-hidden">
+                  <PlayerAvatar avatar={profile.avatar} size={50} />
+                </span>
+                <span
+                  aria-hidden="true"
+                  className="absolute -bottom-0.5 -left-0.5 w-[19px] h-[19px] rounded-full bg-[#F59E0B] border-2 border-[#1D273D] flex items-center justify-center"
+                >
+                  <svg width="9" height="9" viewBox="0 0 12 12" fill="none">
+                    <path d="M2 10L2.6 7.6L8 2.2L9.8 4L4.4 9.4L2 10Z" fill="#0B101B" />
+                  </svg>
+                </span>
+              </button>
               <div className="flex-1 min-w-0">
+                {profile.name && (
+                  <div data-testid="profile-display-name" dir="auto" className="text-[12px] font-black text-[#FBBF24] leading-snug truncate">
+                    {profile.name}
+                  </div>
+                )}
                 <div className="text-sm font-black text-[#F8FAFC] leading-snug break-words">
                   {rank.title}
                 </div>

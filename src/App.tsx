@@ -140,6 +140,8 @@ import { SaveRewardHintBanner } from './components/SaveRewardHintBanner';
 import { getSupabase, setClientContext } from './services/supabaseClient';
 import { notePlayActivity, notePlaySolved } from './services/playSession';
 import { getNativeVersionCode } from './native/androidBridges';
+import { ProfileEditModal } from './components/ProfileEditModal';
+import { pullProfile, syncProfile } from './services/profileStore';
 import { getDeviceId } from './services/cloudAccount';
 import { reportIntegrity } from './services/integrity';
 
@@ -199,6 +201,7 @@ export default function App() {
   const [openCaseId, setOpenCaseId] = useState<number | null>(null);
   const [tutorialOpen, setTutorialOpen] = useState(false);
   const [profileModalOpen, setProfileModalOpen] = useState(false);
+  const [profileEditOpen, setProfileEditOpen] = useState(false);
   const [deviceSettings, setDeviceSettings] = useState<DeviceSettings>(() => loadDeviceSettings());
   const [appVersion, setAppVersion] = useState<string>(() =>
     typeof __APP_VERSION__ === 'string' ? __APP_VERSION__ : ''
@@ -375,8 +378,21 @@ export default function App() {
   useEffect(() => {
     if (!accountSession) return;
     flushPurchaseReceipts().catch(() => {});
+    // 1.3.3: name + avatar follow the account (merge, then push a newer local edit)
+    void pullProfile();
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [accountSession?.userId]);
+  useEffect(() => {
+    const retryProfile = () => {
+      if (!document.hidden) void syncProfile();
+    };
+    window.addEventListener('online', retryProfile);
+    document.addEventListener('visibilitychange', retryProfile);
+    return () => {
+      window.removeEventListener('online', retryProfile);
+      document.removeEventListener('visibilitychange', retryProfile);
+    };
+  }, []);
   useEffect(() => {
     if (!accountSession || !rewardConfig.telegram.enabled) return;
     fetchTelegramRewarded().then((done) => {
@@ -1893,6 +1909,7 @@ export default function App() {
                       onChangeDevice={updateDeviceSettings}
                       onOpenAccount={() => setAccountModalMode('register')}
                       onOpenProfile={() => setProfileModalOpen(true)}
+                      onEditProfile={() => setProfileEditOpen(true)}
                       onOpenTutorial={() => setTutorialOpen(true)}
                     />
                   )}
@@ -2023,7 +2040,16 @@ export default function App() {
               handleSelectTab('home');
               showToastMessage('تمام پیشرفت پرونده‌ها به حالت اولیه بازنشانی شد.');
             }}
+            onEditProfile={() => setProfileEditOpen(true)}
             onClose={() => setProfileModalOpen(false)}
+          />
+        )}
+
+        {profileEditOpen && (
+          <ProfileEditModal
+            signedIn={Boolean(accountSession)}
+            onSaved={(msg) => showToastMessage(msg)}
+            onClose={() => setProfileEditOpen(false)}
           />
         )}
 

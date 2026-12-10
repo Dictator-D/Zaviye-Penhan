@@ -157,6 +157,8 @@ interface SettingsTabProps {
   onChangeDevice: (patch: Partial<DeviceSettings>) => void;
   onOpenAccount: () => void;
   onOpenProfile: () => void;
+  /** 1.3.3: «پروفایل من» */
+  onEditProfile?: () => void;
   onOpenTutorial: () => void;
 }
 
@@ -169,6 +171,7 @@ export const SettingsTab: React.FC<SettingsTabProps> = ({
   onChangeDevice,
   onOpenAccount,
   onOpenProfile,
+  onEditProfile,
   onOpenTutorial,
 }) => {
   const sfxOn = audio.sfxEnabled && !audio.masterMuted;
@@ -324,6 +327,7 @@ export const SettingsTab: React.FC<SettingsTabProps> = ({
             </button>
           </div>
         )}
+        {onEditProfile && <LinkRow label="پروفایل من: نام کاربری و چهره" testId="settings-edit-profile" onClick={onEditProfile} />}
       </Section>
 
       {/* ABOUT */}

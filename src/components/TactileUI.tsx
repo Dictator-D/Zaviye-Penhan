@@ -1,9 +1,10 @@
+import { PlayerAvatar } from './avatars/PlayerAvatar';
+import { useLocalProfile } from '../services/profileStore';
 import React, { useEffect, useRef, useState } from 'react';
 import { AnimatePresence, motion } from 'motion/react';
 import { getDetectiveRank, toPersianDigits } from '../logic/gameRules';
 import type { PlayerState } from '../types/game';
 import {
-  DetectiveAvatarIcon,
   FocusBulbIcon,
   GoldMedallionCoinIcon,
   PlusIcon,
@@ -131,6 +132,7 @@ export const TopHud: React.FC<TopHudProps> = ({
   inboxSlot,
 }) => {
   const rank = getDetectiveRank(state.xp);
+  const profile = useLocalProfile();
   const ringRadius = 21;
   const ringCircumference = 2 * Math.PI * ringRadius;
   const ringOffset = ringCircumference - (rank.progressPercent / 100) * ringCircumference;
@@ -168,7 +170,7 @@ export const TopHud: React.FC<TopHudProps> = ({
             />
           </svg>
           <div className="w-[38px] h-[38px] rounded-full overflow-hidden flex items-center justify-center bg-[#151D2E]">
-            <DetectiveAvatarIcon size={38} />
+            <PlayerAvatar avatar={profile.avatar} size={38} />
           </div>
           {/* Level badge on the XP ring (frees the text column for the bell next to the lamps) */}
           <span
