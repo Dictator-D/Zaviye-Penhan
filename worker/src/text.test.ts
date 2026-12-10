@@ -54,3 +54,26 @@ test('validClientMsgId and etagMatches', () => {
   assert.ok(!etagMatches('"v1-abc"', '"v2-abc"'));
   assert.ok(!etagMatches(null, '"v2-abc"'));
 });
+
+import { foldQuestion, normaliseStrictVerdict, serverQuestionCap } from './text';
+
+test('1.3.3 strict verdict: only yes / no / irrelevant, never prose or "close"', () => {
+  assert.deepEqual(normaliseStrictVerdict('{"verdict":"YES"}'), { verdict: 'yes' });
+  assert.deepEqual(normaliseStrictVerdict('{"verdict":"irrelevant","hint":"x"}'), { verdict: 'irrelevant' });
+  assert.equal(normaliseStrictVerdict('{"verdict":"close"}'), null);
+  assert.equal(normaliseStrictVerdict('بله، چون مرد قاتل بود'), null);
+  assert.equal(normaliseStrictVerdict('{"answer":"yes"}'), null);
+});
+
+test('1.3.3 question fold for the answer cache', () => {
+  assert.equal(foldQuestion('آیا مرد مسموم شد؟'), foldQuestion('ايا مرد  مسموم شد ?'));
+  assert.equal(foldQuestion('آیا ۲ نفر بودند؟'), foldQuestion('آیا 2 نفر بودند'));
+  assert.equal(foldQuestion('می‌دانست؟'), 'می دانست');
+  assert.notEqual(foldQuestion('آیا مرد مسموم شد؟'), foldQuestion('آیا زن مسموم شد؟'));
+});
+
+test('1.3.3 server question allowance per device + case + day', () => {
+  assert.equal(serverQuestionCap(10), 40);
+  assert.equal(serverQuestionCap(undefined), 46);
+  assert.equal(serverQuestionCap(100), 80);
+});

@@ -99,3 +99,35 @@ export function etagMatches(ifNoneMatch: string | null, etag: string): boolean {
     .map((t) => t.trim().replace(/^W\//, ''))
     .some((t) => t === '*' || t === bare);
 }
+
+/* ----------------------------------------------------------------------------
+ * 1.3.3 strict yes/no interrogation (answers only بله / خیر / بی‌ربط from the case's ground truth)
+ * -------------------------------------------------------------------------- */
+const STRICT_VERDICTS = new Set(['yes', 'no', 'irrelevant']);
+
+/** Only yes / no / irrelevant; any other label (or prose) is unusable → next model / offline judge. */
+export function normaliseStrictVerdict(text: string): { verdict: 'yes' | 'no' | 'irrelevant' } | null {
+  const parsed = parseModelJson<{ verdict?: unknown }>(text);
+  const v = parsed && typeof parsed === 'object' && typeof parsed.verdict === 'string' ? parsed.verdict.trim().toLowerCase() : '';
+  return STRICT_VERDICTS.has(v) ? { verdict: v as 'yes' | 'no' | 'irrelevant' } : null;
+}
+
+/**
+ * Question fold for the answer cache: Arabic ي/ك → Persian, Persian/Arabic digits → ASCII, ZWNJ / tatweel /
+ * diacritics / punctuation removed, whitespace collapsed, lower case. Two wordings that fold the same get the
+ * same (ground-truth based) answer without another model call.
+ */
+export function foldQuestion(q: string): string {
+  let s = q.normalize('NFC').toLowerCase();
+  s = s.replace(/[يى]/g, 'ی').replace(/ك/g, 'ک').replace(/[ۀة]/g, 'ه').replace(/[أإآ]/g, 'ا').replace(/ؤ/g, 'و');
+  s = s.replace(/[۰-۹]/g, (d) => String('۰۱۲۳۴۵۶۷۸۹'.indexOf(d))).replace(/[٠-٩]/g, (d) => String('٠١٢٣٤٥٦٧٨٩'.indexOf(d)));
+  s = s.replace(/[\u064B-\u065F\u0670\u0640]/g, '').replace(/\u200c/g, ' ');
+  s = s.replace(/[؟?!.,،:;؛"'«»()\[\]{}\-–—…]/g, ' ');
+  return s.replace(/\s+/g, ' ').trim();
+}
+
+/** Per device + case + day question allowance on the server (generous: replays and re-asks after a reset). */
+export function serverQuestionCap(maxQuestions: unknown): number {
+  const m = typeof maxQuestions === 'number' && Number.isFinite(maxQuestions) && maxQuestions > 0 ? Math.floor(maxQuestions) : 12;
+  return Math.min(80, m * 3 + 10);
+}
