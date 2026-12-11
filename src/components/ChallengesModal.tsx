@@ -46,6 +46,7 @@ import { soundEngine } from '../audio/soundEngine';
 import { CheckIcon, ChevronLeftIcon, CloseIcon, PadlockIcon } from './icons/DetectiveIcons';
 import { useAndroidBack } from './useAndroidBack';
 import { useReducedMotion } from './MotionPreference';
+import { EntryCurtain } from './EntryCurtain';
 
 interface ChallengesModalProps {
   state: PlayerState;
@@ -88,6 +89,7 @@ export const ChallengesModal: React.FC<ChallengesModalProps> = ({ state, allCase
   const [result, setResult] = useState<ChallengeAttempt | null>(null);
   const [finishError, setFinishError] = useState<string | null>(null);
   const [resumeOffer, setResumeOffer] = useState<ChallengeAttempt | null>(null);
+  const [curtainDoneFor, setCurtainDoneFor] = useState<string | null>(null);
 
   const mounted = useRef(true);
   const startNonce = useRef<{ id: string; nonce: string } | null>(null);
@@ -661,6 +663,9 @@ export const ChallengesModal: React.FC<ChallengesModalProps> = ({ state, allCase
         data-testid="challenges-modal"
         className="max-h-[90%] flex flex-col rounded-t-[28px] bg-[#151D2E] border-t border-[#2E4062] shadow-[0_-16px_40px_rgba(3,6,14,0.88)] overflow-hidden relative"
       >
+        {view.kind === 'play' && attempt && curtainDoneFor !== attempt.id && (
+          <EntryCurtain testId="challenge-entry-curtain" label="چالش شروع شد…" onDone={() => setCurtainDoneFor(attempt.id)} />
+        )}
         <div className="w-10 h-1 rounded-full bg-[#334155] mx-auto mt-3 shrink-0" aria-hidden="true" />
         <div className="px-5 pt-3 pb-3.5 border-b border-[#263450] flex items-center justify-between gap-2">
           <h2 className="text-base font-black text-[#F8FAFC] leading-snug truncate">{title}</h2>

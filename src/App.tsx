@@ -177,6 +177,8 @@ import { OnboardingModal } from './components/OnboardingModal';
 import { clearCachedClubs } from './services/clubsApi';
 import { StoryModal } from './components/StoryModal';
 import { ChallengesModal } from './components/ChallengesModal';
+import { HorrorIntro, shouldPlayHorrorIntro } from './components/HorrorIntro';
+import { EntryCurtain } from './components/EntryCurtain';
 import { flushPendingFinish, readChallengeSummary } from './services/challengesApi';
 import { setStoryOwner, useStory } from './services/storyStore';
 import { storySummary } from './logic/story';
@@ -251,6 +253,9 @@ export default function App() {
   const [socialTab, setSocialTab] = useState<'friends' | 'room'>('friends');
   const [storyOpen, setStoryOpen] = useState(false);
   const [challengesOpen, setChallengesOpen] = useState(false);
+  // 1.3.3 part 3 (D): horror intro cut (once per launch) + case entry curtain (buttons protected while it plays)
+  const [horrorIntro, setHorrorIntro] = useState(false);
+  const [caseCurtainDoneFor, setCaseCurtainDoneFor] = useState<number | null>(null);
   const [challengeSummary, setChallengeSummary] = useState(() => readChallengeSummary());
   useEffect(() => {
     // a guest never sees (or edits) a signed-out account's story copy
@@ -2049,6 +2054,8 @@ export default function App() {
 
   const openCaseItem =
     openCaseId != null ? allCases.find((c) => c.id === openCaseId) ?? null : null;
+  // leaving a case re-arms its entry curtain for the next open (same case included)
+  if (openCaseId == null && caseCurtainDoneFor !== null) setCaseCurtainDoneFor(null);
 
   return (
     <MotionPreferenceProvider reduceMotion={deviceSettings.reduceMotion}>
@@ -2072,7 +2079,18 @@ export default function App() {
               transition={{ duration: 0.28 }}
               className="flex-1 flex flex-col overflow-hidden"
             >
-              <IntroScreen onComplete={() => setShowIntro(false)} />
+              <IntroScreen
+                onComplete={() => {
+                  setShowIntro(false);
+                  let reduce = deviceSettings.reduceMotion;
+                  try {
+                    reduce = reduce || window.matchMedia?.('(prefers-reduced-motion: reduce)').matches === true;
+                  } catch {
+                    // ignore
+                  }
+                  if (shouldPlayHorrorIntro(reduce)) setHorrorIntro(true);
+                }}
+              />
             </motion.div>
           ) : openCaseItem ? (
             <motion.div
@@ -2081,8 +2099,15 @@ export default function App() {
               animate={{ opacity: 1, y: 0, scale: 1 }}
               exit={{ opacity: 0, y: 16, scale: 0.98 }}
               transition={{ type: 'spring', stiffness: 360, damping: 32 }}
-              className="flex-1 flex flex-col overflow-hidden"
+              className="relative flex-1 flex flex-col overflow-hidden"
             >
+              {caseCurtainDoneFor !== openCaseItem.id && (
+                <EntryCurtain
+                  testId="case-entry-curtain"
+                  label="پرونده باز می‌شود…"
+                  onDone={() => setCaseCurtainDoneFor(openCaseItem.id)}
+                />
+              )}
               <ActiveCaseScreen
                 caseItem={openCaseItem}
                 allCases={allCases}
@@ -2283,6 +2308,9 @@ export default function App() {
             </motion.div>
           )}
         </AnimatePresence>
+
+        {/* 1.3.3 part 3 (D): horror intro cut over the already-mounted game (skippable, once per launch) */}
+        {horrorIntro && <HorrorIntro onDone={() => setHorrorIntro(false)} />}
 
         {/* Global Overlays */}
         {dailyStreakModalOpen && (

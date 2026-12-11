@@ -55,6 +55,8 @@ import { CheckIcon, CloseIcon, CopyIcon } from './icons/DetectiveIcons';
 import { useAndroidBack } from './useAndroidBack';
 import { PlayerProfileSheet } from './PlayerProfileSheet';
 import { ClubsPanel } from './ClubsPanel';
+import { useReducedMotion } from './MotionPreference';
+import { EntryCurtain } from './EntryCurtain';
 
 interface SocialModalProps {
   state: PlayerState;
@@ -144,6 +146,9 @@ export const SocialModal: React.FC<SocialModalProps> = ({
   overlayOpenRef.current = viewingNo !== null;
   const [social, setSocial] = useState<SocialState>(() => (signedIn ? readCachedSocial() : EMPTY_SOCIAL));
   const [loading, setLoading] = useState(false);
+  const reduce = useReducedMotion();
+  // 1.3.3 part 3 (D): entering a room (lobby, then the shared case) plays the entry curtain once per step
+  const [roomCurtainDone, setRoomCurtainDone] = useState<string | null>(null);
   const [banner, setBanner] = useState<string | null>(null);
   const [copied, setCopied] = useState<'id' | 'code' | null>(null);
   const copyTimer = useRef<number | null>(null);
@@ -550,8 +555,15 @@ export const SocialModal: React.FC<SocialModalProps> = ({
         role="dialog"
         aria-modal="true"
         aria-label="دوستان، اتاق بازی و باشگاه"
-        className="max-h-[88%] flex flex-col rounded-t-[28px] bg-[#151D2E] border-t border-[#2E4062] shadow-[0_-16px_40px_rgba(3,6,14,0.88)] overflow-hidden"
+        className="relative max-h-[88%] flex flex-col rounded-t-[28px] bg-[#151D2E] border-t border-[#2E4062] shadow-[0_-16px_40px_rgba(3,6,14,0.88)] overflow-hidden"
       >
+        {tab === 'room' && room && room.status !== 'closed' && roomCurtainDone !== `${room.id}:${room.status === 'lobby' ? 'l' : 'p'}` && (
+          <EntryCurtain
+            testId="room-entry-curtain"
+            label={room.status === 'lobby' ? 'ورود به اتاق…' : 'پرونده مشترک باز می‌شود…'}
+            onDone={() => setRoomCurtainDone(`${room.id}:${room.status === 'lobby' ? 'l' : 'p'}`)}
+          />
+        )}
         <div className="w-10 h-1 rounded-full bg-[#334155] mx-auto mt-3 shrink-0" aria-hidden="true" />
         <div className="px-5 pt-3 pb-3.5 border-b border-[#263450] flex items-center justify-between gap-2">
           <h2 className="text-base font-black text-[#F8FAFC] leading-snug">دوستان، اتاق بازی و باشگاه</h2>
@@ -592,7 +604,13 @@ export const SocialModal: React.FC<SocialModalProps> = ({
                 <div className="min-w-0">
                   <div className="text-[11px] font-bold text-[#94A3B8]">شناسه بازیکن من</div>
                   <div data-testid="social-my-id" dir="ltr" className="mt-1 text-lg font-black text-[#FBBF24] tabular-nums tracking-wider text-right">
-                    {social.meNo ? toPersianDigits(formatPlayerNo(social.meNo)) : loading ? '…' : '—'}
+                    {social.meNo ? (
+                      toPersianDigits(formatPlayerNo(social.meNo))
+                    ) : loading ? (
+                      <span className="inline-block h-5 w-28 rounded-full bg-[#263450] animate-pulse align-middle" aria-label="در حال بارگذاری" />
+                    ) : (
+                      '—'
+                    )}
                   </div>
                 </div>
                 <button
@@ -637,6 +655,14 @@ export const SocialModal: React.FC<SocialModalProps> = ({
                 ))}
               </div>
 
+              <motion.div
+                key={tab}
+                data-testid={`social-pane-${tab}`}
+                initial={reduce ? false : { opacity: 0, y: 12 }}
+                animate={{ opacity: 1, y: 0 }}
+                transition={{ duration: 0.24, ease: [0.16, 1, 0.3, 1] }}
+                className="space-y-4"
+              >
               {tab === 'clubs' ? (
                 <ClubsPanel onOpenProfile={openProfile} copyText={copyText} />
               ) : tab === 'friends' ? (
@@ -756,7 +782,20 @@ export const SocialModal: React.FC<SocialModalProps> = ({
                     <h3 className="text-sm font-black text-[#F8FAFC]">
                       دوستان من {social.friends.length > 0 && <span className="text-[#94A3B8] text-xs">({toPersianDigits(social.friends.length)})</span>}
                     </h3>
-                    {social.friends.length === 0 ? (
+                    {social.friends.length === 0 && loading && !social.meNo ? (
+                      // first load without a cache: placeholders instead of a confusing "no friends yet"
+                      <div className="space-y-2.5" data-testid="friends-skeleton" aria-busy="true" aria-label="در حال بارگذاری دوستان">
+                        {[0, 1, 2].map((i) => (
+                          <div key={i} className="flex items-center gap-2.5" aria-hidden="true">
+                            <span className="w-[34px] h-[34px] rounded-full bg-[#263450] animate-pulse shrink-0" />
+                            <span className="flex-1 space-y-1.5">
+                              <span className="block h-3 w-28 rounded-full bg-[#263450] animate-pulse" />
+                              <span className="block h-2.5 w-16 rounded-full bg-[#263450]/70 animate-pulse" />
+                            </span>
+                          </div>
+                        ))}
+                      </div>
+                    ) : social.friends.length === 0 ? (
                       <p className="text-[11px] font-bold text-[#94A3B8] leading-[1.8]">
                         هنوز دوستی اضافه نکردی؛ شناسه‌ات رو برای دوستت بفرست یا شناسه اون رو بالا وارد کن.
                       </p>
@@ -1117,6 +1156,7 @@ export const SocialModal: React.FC<SocialModalProps> = ({
                   </button>
                 </>
               )}
+              </motion.div>
             </>
           )}
         </div>
