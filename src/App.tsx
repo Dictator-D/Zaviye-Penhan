@@ -176,6 +176,8 @@ import { getProfile, pullProfile, setNameChargeHandler, syncProfile } from './se
 import { OnboardingModal } from './components/OnboardingModal';
 import { clearCachedClubs } from './services/clubsApi';
 import { StoryModal } from './components/StoryModal';
+import { ChallengesModal } from './components/ChallengesModal';
+import { flushPendingFinish, readChallengeSummary } from './services/challengesApi';
 import { setStoryOwner, useStory } from './services/storyStore';
 import { storySummary } from './logic/story';
 import {
@@ -248,6 +250,8 @@ export default function App() {
   const [socialOpen, setSocialOpen] = useState(false);
   const [socialTab, setSocialTab] = useState<'friends' | 'room'>('friends');
   const [storyOpen, setStoryOpen] = useState(false);
+  const [challengesOpen, setChallengesOpen] = useState(false);
+  const [challengeSummary, setChallengeSummary] = useState(() => readChallengeSummary());
   useEffect(() => {
     // a guest never sees (or edits) a signed-out account's story copy
     if (!loadAccountSession()) setStoryOwner(null);
@@ -411,7 +415,10 @@ export default function App() {
   // Signed-in players collect any referral rewards that became due while away.
   useEffect(() => {
     if (!accountSession) return;
-    collectServerRewards('background').catch(() => {});
+    // 1.3.3 challenges: a finish whose answer was lost is resent first, so its reward is collected here too
+    flushPendingFinish()
+      .catch(() => null)
+      .finally(() => collectServerRewards('background').catch(() => {}));
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [accountSession?.userId]);
 
@@ -1402,7 +1409,7 @@ export default function App() {
 
   /** Claims server-side rewards (account bonus, referral bonuses) exactly once and adds them. */
   const collectServerRewards = useCallback(
-    async (context: 'login' | 'referral' | 'background' | 'gift' | 'telegram') => {
+    async (context: 'login' | 'referral' | 'background' | 'gift' | 'telegram' | 'challenge') => {
       const claim = await claimServerCoinGrants();
       if (!claim) return;
       setState((prev) => ({
@@ -1438,6 +1445,8 @@ export default function App() {
                   ? 'کد هدیه ثبت شد و سکه‌هایش واریز شد!'
                   : context === 'telegram'
                   ? 'جایزه عضویت در کانال تلگرام واریز شد!'
+                  : context === 'challenge' || claim.reasons.includes('challenge')
+                  ? 'جایزه چالش با تأیید سرور واریز شد!'
                   : 'جایزه دعوت دوستانت واریز شد!',
             }),
         boxKind: 'gift',
@@ -1512,6 +1521,12 @@ export default function App() {
   };
 
   /** 1.3.3: a co-op room was solved: collect the server's capped co-op bonus (coin grants) */
+  const handleChallengeReward = useCallback(() => {
+    window.setTimeout(() => {
+      collectServerRewards('challenge').catch(() => {});
+    }, 400);
+  }, [collectServerRewards]);
+
   const handleCoopSolved = useCallback(() => {
     window.setTimeout(() => {
       collectServerRewards('background').catch(() => {});
@@ -2169,6 +2184,14 @@ export default function App() {
                         setSocialOpen(true);
                       }}
                       onOpenStory={() => setStoryOpen(true)}
+                      onOpenChallenges={() => setChallengesOpen(true)}
+                      challengesLabel={
+                        challengeSummary && challengeSummary.total > 0
+                          ? challengeSummary.open > 0
+                            ? `${toPersianDigits(challengeSummary.open)} چالش باز`
+                            : 'همه چالش‌ها انجام شد'
+                          : 'روزانه، هفتگی و ویژه'
+                      }
                       storyLabel={
                         storyStats.done >= storyStats.total
                           ? 'داستان کامل شد!'
@@ -2398,6 +2421,23 @@ export default function App() {
               setOpenCaseId(id);
             }}
             onClose={() => setStoryOpen(false)}
+          />
+        )}
+
+        {challengesOpen && (
+          <ChallengesModal
+            state={state}
+            allCases={allCases}
+            signedIn={Boolean(accountSession)}
+            onSignIn={() => {
+              setChallengesOpen(false);
+              setAccountModalMode('register');
+            }}
+            onReward={handleChallengeReward}
+            onClose={() => {
+              setChallengesOpen(false);
+              setChallengeSummary(readChallengeSummary());
+            }}
           />
         )}
 
